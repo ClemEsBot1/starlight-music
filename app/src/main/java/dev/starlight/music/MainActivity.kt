@@ -67,6 +67,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         val repo = (application as App).repo
         if (savedInstanceState == null) receive(intent)
+        // Needed for the media notification (and the status-bar island that mirrors it).
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Lavender, secondary = Pink, surface = Night2, background = Night1)) {
                 controller?.let { App(repo, it) } ?: Starfield()
@@ -386,8 +390,6 @@ private fun Organise(repo: Repo) {
         val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) granted = Environment.isExternalStorageManager() }
         owner.lifecycle.addObserver(o); onDispose { owner.lifecycle.removeObserver(o) }
     }
-    val notif = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
-    LaunchedEffect(Unit) { if (Build.VERSION.SDK_INT >= 33) notif.launch(Manifest.permission.POST_NOTIFICATIONS) }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { it?.let(repo::export) }
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(repo::apply) }
     var showBlocked by remember { mutableStateOf(false) }
