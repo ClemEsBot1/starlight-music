@@ -13,6 +13,13 @@ class LogicTest {
         assertEquals(1, activeLine(l, 5200))
     }
 
+    @Test fun cleansTitlesForLyricSearch() {
+        assertEquals("Gone", Repo.cleanTitle("Gone (feat. Consequence & Cam'ron)"))
+        assertEquals("New God Flow.1", Repo.cleanTitle("New God Flow.1 - Album Version (Edited)"))
+        assertEquals("Lost In The World", Repo.cleanTitle("Lost In The World (Album Version (Edited))"))
+        assertEquals("Freeee (Ghost Town Pt. 2)", Repo.cleanTitle("Freeee (Ghost Town Pt. 2)"))
+    }
+
     @Test fun plainLyricsAreNotSynced() = assertNull(parseLrc("just words\nno tags"))
 
     @Test fun mergeAppliesMetadataWithoutMoving() {

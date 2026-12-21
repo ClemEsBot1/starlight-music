@@ -407,7 +407,8 @@ private fun Organise(repo: Repo) {
         }
         if (repo.lib.tracks.isNotEmpty()) TextButton({ export.launch("starlight-library.json") }, enabled = !busy) { Text("Or save the file instead", color = Lavender) }
         Step("3", "Apply Claude's plan", "In the Claude app, share starlight-plan.json to Starlight, or open it here. Your files stay where they are; synced lyrics are downloaded.", "Open plan", repo.lib.tracks.isNotEmpty() && !busy) { import.launch(arrayOf("*/*")) }
-        Step("4", "Review", "Open any album in Library. Use ⋮ → Remove & blacklist to drop a song for good: future scans and plans skip it.", null, false) {}
+        Step("4", "Lyrics", "${repo.missingLyrics} songs without lyrics. Keep Starlight open while it searches; run it again to retry any that failed.", "Find", repo.missingLyrics > 0 && !busy) { repo.findMissingLyrics() }
+        Step("5", "Review", "Open any album in Library. Use ⋮ → Remove & blacklist to drop a song for good: future scans and plans skip it.", null, false) {}
 
         Column(Modifier.fillMaxWidth().glass().padding(16.dp)) {
             Row(Modifier.fillMaxWidth().tap { showBlocked = !showBlocked }, verticalAlignment = Alignment.CenterVertically) {

@@ -10,6 +10,8 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -133,20 +135,34 @@ class Repo(private val ctx: Context) {
 
     fun applyText(text: String) = job("Reading plan…") { applyNow(text) }
 
-    private fun applyNow(text: String): String {
+    private suspend fun applyNow(text: String): String {
         val (merged, summary) = merge(lib, parsePlan(text))
         save(merged)
-        // Lyrics: fetch for every sorted track still missing them, saving as we go.
-        val todo = merged.tracks.filter { it.categorised && it.lyrics == null }
+        return "$summary ${findLyrics()}"
+    }
+
+    val missingLyrics get() = lib.tracks.visible().count { it.lyrics == null }
+
+    fun findMissingLyrics() = job("Finding lyrics…") { findLyrics() }
+
+    /** Fetches lyrics for every visible track without them, 4 at a time, saving after each batch. */
+    private suspend fun findLyrics(): String {
+        val todo = lib.tracks.visible().filter { it.lyrics == null }
         var found = 0
-        todo.forEachIndexed { i, t ->
-            busy = "Finding lyrics ${i + 1}/${todo.size}"
-            val lrc = fetchLyrics(t) ?: return@forEachIndexed
-            found++
-            val cur = lib
-            save(cur.copy(tracks = cur.tracks.map { if (it.id == t.id) it.copy(lyrics = lrc) else it }))
+        todo.chunked(4).forEachIndexed { b, batch ->
+            busy = "Finding lyrics ${minOf((b + 1) * 4, todo.size)}/${todo.size}"
+            val got = kotlinx.coroutines.coroutineScope {
+                batch.map { t -> async(Dispatchers.IO) { t.id to fetchLyrics(t) } }.awaitAll()
+            }.filter { it.second != null }.toMap()
+            if (got.isNotEmpty()) {
+                found += got.size
+                val cur = lib
+                // Duplicates share lyrics with the copy that was looked up.
+                val byDup = cur.tracks.filter { it.id in got }.associate { it.dupKey to got[it.id] }
+                save(cur.copy(tracks = cur.tracks.map { t -> (got[t.id] ?: byDup[t.dupKey])?.let { t.copy(lyrics = it) } ?: t }))
+            }
         }
-        return "$summary Lyrics found for $found of ${todo.size}."
+        return "Lyrics found for $found of ${todo.size}."
     }
 
     // ---------- Blacklist ----------
@@ -159,13 +175,22 @@ class Repo(private val ctx: Context) {
     // ---------- helpers ----------
     private fun open(url: String) = (URL(url).openConnection() as HttpURLConnection).apply {
         setRequestProperty("User-Agent", "Starlight Music Android")
-        connectTimeout = 8000; readTimeout = 15000
+        connectTimeout = 15000; readTimeout = 20000
     }
 
-    private fun get(url: String): String? = runCatching {
-        val c = open(url)
-        if (c.responseCode != 200) null else c.inputStream.bufferedReader().readText()
-    }.getOrNull()
+    /** GET with one retry on network errors, 429 and 5xx. 404 means "not found": no retry. */
+    private fun get(url: String): String? {
+        repeat(2) { attempt ->
+            val code = runCatching {
+                val c = open(url)
+                if (c.responseCode == 200) return c.inputStream.bufferedReader().readText()
+                c.responseCode
+            }.getOrDefault(-1)
+            if (code in 400..499 && code != 429) return null
+            if (attempt == 0) Thread.sleep(1500)
+        }
+        return null
+    }
 
     // ---------- In-app update (from GitHub Releases) ----------
     data class Update(val version: String, val code: Long, val url: String)
@@ -211,15 +236,20 @@ class Repo(private val ctx: Context) {
         fun JSONObject.lyr() = listOf("syncedLyrics", "plainLyrics")
             .firstNotNullOfOrNull { k -> if (isNull(k)) null else optString(k).ifBlank { null } }
         fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+        val artist = t.albumArtist?.takeUnless { it == "Various Artists" } ?: t.artist.split(",", "&", " feat").first().trim()
+        val title = cleanTitle(t.title)
+        val sec = t.durationMs / 1000
 
-        val artist = t.albumArtist ?: t.artist
-        get("$LRCLIB/get?artist_name=${enc(t.artist)}&track_name=${enc(t.title)}&album_name=${enc(t.album)}&duration=${t.durationMs / 1000}")
-            ?.let { JSONObject(it).lyr() }?.let { return it }
-        val hits = get("$LRCLIB/search?artist_name=${enc(artist)}&track_name=${enc(t.title)}")?.let { JSONArray(it) } ?: return null
-        // Prefer a hit within 3 s of our duration, synced over plain.
-        val objs = (0 until hits.length()).map { hits.getJSONObject(it) }
-            .filter { kotlin.math.abs(it.optDouble("duration", 0.0) - t.durationMs / 1000.0) < 3 || t.durationMs == 0L }
-        return (objs.firstOrNull { !it.isNull("syncedLyrics") } ?: objs.firstOrNull())?.lyr()
+        get("$LRCLIB/get?artist_name=${enc(artist)}&track_name=${enc(title)}&duration=$sec")?.let { JSONObject(it).lyr() }?.let { return it }
+        // Fallbacks, loosest last. Accept the closest-length hit within 15 s, synced preferred.
+        for (q in listOf("track_name=${enc(title)}&artist_name=${enc(artist)}", "q=${enc("$artist $title")}", "track_name=${enc(title)}")) {
+            val arr = get("$LRCLIB/search?$q")?.let(::JSONArray) ?: continue
+            val best = (0 until arr.length()).map { arr.getJSONObject(it) }
+                .filter { it.lyr() != null && kotlin.math.abs(it.optDouble("duration", 0.0) - sec) <= 15 }
+                .minWithOrNull(compareBy({ it.isNull("syncedLyrics") }, { kotlin.math.abs(it.optDouble("duration", 0.0) - sec) }))
+            best?.lyr()?.let { return it }
+        }
+        return null
     }
 
     companion object {
@@ -236,6 +266,12 @@ class Repo(private val ctx: Context) {
             f.inputStream().use { s -> val b = ByteArray(65536); val n = s.read(b); if (n > 0) md.update(b, 0, n) }
             return md.digest().take(10).joinToString("") { "%02x".format(it) }
         }
+
+        /** "Gone (feat. X)" -> "Gone"; also drops "(Album Version (Edited))" style suffixes. */
+        fun cleanTitle(t: String) = t
+            .replace(Regex("""\s*[(\[](feat|ft|with|prod)\.?\s[^)\]]*[)\]]""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s*(-\s*album version.*|\(album version.*)$""", RegexOption.IGNORE_CASE), "")
+            .trim()
 
         /** Claude may wrap the JSON in a ```json fence or add prose; take the outermost object. */
         fun parsePlan(text: String): Plan {

@@ -92,7 +92,7 @@ Reply with ONE downloadable JSON file named starlight-plan.json, in exactly this
 {"format":"starlight-plan/1","tracks":[{"id":"<unchanged id>","title":"","artist":"","album":"","albumArtist":"","trackNumber":1,"trackTotal":12,"disc":1,"year":2020,"genre":"","notMusic":false}]}
 Rules:
 - Keep every id exactly as given. Include one entry per track.
-- album = the official release the song first appeared on (the single's name if it was only a single).
+- album = the official album the song first appeared on. Songs that are not on any album (singles, one-offs) go in album "Singles" with albumArtist "Various Artists", numbered by release date, without trackTotal.
 - trackNumber and trackTotal follow that release's official tracklist (look it up if you can); trackTotal = number of tracks on the release. The app greys out albums that are missing tracks.
 - Duplicate files of the same song: give them identical fields; the app hides the extra copies.
 - albumArtist = the album's main artist, so featured artists do not split an album.
