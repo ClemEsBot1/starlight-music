@@ -1,0 +1,390 @@
+package dev.starlight.music
+
+import android.Manifest
+import android.content.ComponentName
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import kotlinx.coroutines.delay
+import java.io.File
+
+class MainActivity : ComponentActivity() {
+    private var controller by mutableStateOf<MediaController?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val repo = (application as App).repo
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme(primary = Lavender, secondary = Pink, surface = Night2, background = Night1)) {
+                controller?.let { App(repo, it) } ?: Starfield()
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val f = MediaController.Builder(this, SessionToken(this, ComponentName(this, PlaybackService::class.java))).buildAsync()
+        f.addListener({ controller = f.get() }, ContextCompat.getMainExecutor(this))
+    }
+
+    override fun onStop() {
+        controller?.release()
+        controller = null
+        super.onStop()
+    }
+}
+
+private sealed interface Screen {
+    data object Home : Screen
+    data class Album(val key: String) : Screen
+    data object Player : Screen
+    data object Lyrics : Screen
+}
+
+// ---------- Player state ----------
+@Stable
+private class PlayerUi(val c: MediaController) {
+    var id by mutableStateOf(c.currentMediaItem?.mediaId)
+    var playing by mutableStateOf(c.isPlaying)
+    init {
+        c.addListener(object : Player.Listener {
+            override fun onEvents(p: Player, e: Player.Events) { id = p.currentMediaItem?.mediaId; playing = p.isPlaying }
+        })
+    }
+
+    fun play(queue: List<Track>, start: Int) {
+        c.setMediaItems(queue.map { t ->
+            MediaItem.Builder().setMediaId(t.id)
+                .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.fromFile(File(t.path))).build())
+                .setMediaMetadata(MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist).setAlbumTitle(t.album).build())
+                .build()
+        }, start, 0)
+        c.prepare()
+        c.play()
+    }
+}
+
+@Composable
+private fun position(c: MediaController, fast: Boolean): Long {
+    var pos by remember { mutableLongStateOf(c.currentPosition) }
+    LaunchedEffect(c, fast) { while (true) { pos = c.currentPosition; delay(if (fast) 50 else 500) } }
+    return pos
+}
+
+@Composable
+private fun App(repo: Repo, controller: MediaController) {
+    val player = remember(controller) { PlayerUi(controller) }
+    var stack by remember { mutableStateOf(listOf<Screen>(Screen.Home)) }
+    fun go(s: Screen) { stack = stack + s }
+    fun back() { stack = stack.dropLast(1) }
+    BackHandler(stack.size > 1) { back() }
+
+    val tracks = repo.lib.tracks
+    val now = tracks.firstOrNull { it.id == player.id }
+
+    AnimatedContent(
+        stack.last(),
+        transitionSpec = { (fadeIn(tween(220)) + scaleIn(tween(220), initialScale = 0.98f)) togetherWith fadeOut(tween(150)) },
+        label = "nav",
+    ) { screen ->
+        when (screen) {
+            Screen.Home -> Home(repo, player, now, onAlbum = { go(Screen.Album(it)) }, onPlayer = { go(Screen.Player) })
+            is Screen.Album -> AlbumScreen(repo, screen.key, player, now, ::back) { go(Screen.Player) }
+            Screen.Player -> now?.let { PlayerScreen(player, it, ::back) { go(Screen.Lyrics) } } ?: LaunchedEffect(Unit) { back() }
+            Screen.Lyrics -> now?.let { LyricsScreen(it, position(player.c, true), { p -> player.c.seekTo(p) }, ::back) } ?: LaunchedEffect(Unit) { back() }
+        }
+    }
+}
+
+// ---------- Home ----------
+@Composable
+private fun Home(repo: Repo, player: PlayerUi, now: Track?, onAlbum: (String) -> Unit, onPlayer: () -> Unit) {
+    var tab by rememberSaveable { mutableIntStateOf(if (repo.lib.tracks.isEmpty()) 1 else 0) }
+    Box(Modifier.fillMaxSize()) {
+        Starfield()
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Text(
+                "Starlight", fontSize = 34.sp, fontWeight = FontWeight.Black,
+                style = LocalTextStyle.current.copy(brush = Brush.linearGradient(listOf(Color.White, Lavender, Pink))),
+                modifier = Modifier.padding(20.dp, 16.dp, 20.dp, 8.dp),
+            )
+            Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Library", "Organise").forEachIndexed { i, label ->
+                    val sel = tab == i
+                    Text(
+                        label, color = if (sel) Night1 else Color.White, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clip(CircleShape)
+                            .background(if (sel) Lavender else Color.White.copy(alpha = 0.08f))
+                            .tap { tab = i }.padding(horizontal = 18.dp, vertical = 8.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Box(Modifier.weight(1f)) {
+                if (tab == 0) LibraryGrid(repo, onAlbum) else Organise(repo)
+            }
+            if (now != null) MiniPlayer(player, now, onPlayer)
+        }
+    }
+}
+
+@Composable
+private fun LibraryGrid(repo: Repo, onAlbum: (String) -> Unit) {
+    val albums = remember(repo.lib.tracks) {
+        repo.lib.tracks.groupBy { it.albumKey }.entries
+            .sortedWith(compareBy({ it.key == UNSORTED }, { it.key.lowercase() }))
+    }
+    if (albums.isEmpty()) {
+        Box(Modifier.fillMaxSize(), Alignment.Center) { Text("No music yet. Open Organise and scan.", color = Sub) }
+        return
+    }
+    LazyVerticalGrid(
+        GridCells.Adaptive(160.dp), contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 24.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        items(albums, key = { it.key }) { (key, list) ->
+            val first = list.first()
+            Column(Modifier.tap { onAlbum(key) }) {
+                Cover(first.path, Modifier.fillMaxWidth().aspectRatio(1f))
+                Spacer(Modifier.height(8.dp))
+                Text(if (key == UNSORTED) "Unsorted" else first.album, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (key == UNSORTED) "${list.size} songs" else first.albumArtist ?: first.artist, color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniPlayer(player: PlayerUi, t: Track, onOpen: () -> Unit) {
+    Row(
+        Modifier.navigationBarsPadding().padding(10.dp).fillMaxWidth().glass(16.dp).tap(onOpen).padding(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Cover(t.path, Modifier.size(44.dp), 8.dp)
+        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+            Text(t.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(t.artist, color = Sub, fontSize = 12.sp, maxLines = 1)
+        }
+        IconButton({ if (player.playing) player.c.pause() else player.c.play() }) {
+            Icon(if (player.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (player.playing) "Pause" else "Play", tint = Color.White)
+        }
+    }
+}
+
+// ---------- Album ----------
+@Composable
+private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, onBack: () -> Unit, onPlayer: () -> Unit) {
+    val list = repo.lib.tracks.filter { it.albumKey == key }.sortedWith(compareBy({ it.disc }, { it.trackNumber }, { it.title }))
+    var confirm by remember { mutableStateOf<Track?>(null) }
+    LaunchedEffect(list.isEmpty()) { if (list.isEmpty()) onBack() }
+    if (list.isEmpty()) return
+    val head = list.first()
+    Box(Modifier.fillMaxSize()) {
+        Starfield()
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = WindowInsets.systemBars.asPaddingValues()) {
+            item {
+                IconButton(onBack, Modifier.padding(8.dp)) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = Color.White) }
+                Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Cover(head.path, Modifier.fillMaxWidth(0.7f).aspectRatio(1f), 18.dp)
+                    Spacer(Modifier.height(16.dp))
+                    Text(if (key == UNSORTED) "Unsorted" else head.album, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    Text(if (key == UNSORTED) "Not categorised yet" else listOfNotNull(head.albumArtist ?: head.artist, head.year?.toString()).joinToString(" · "), color = Sub)
+                    Spacer(Modifier.height(16.dp))
+                    Button({ player.play(list, 0); onPlayer() }, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Night1)) {
+                        Icon(Icons.Rounded.PlayArrow, null); Text("Play", fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+            items(list, key = { it.id }) { t ->
+                var menu by remember { mutableStateOf(false) }
+                Row(
+                    Modifier.fillMaxWidth().tap { player.play(list, list.indexOf(t)) }.padding(start = 24.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(if (t.trackNumber > 0) "${t.trackNumber}" else "•", color = Sub, modifier = Modifier.width(28.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(t.title, color = if (t.id == now?.id) Lavender else Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(t.artist + if (t.lyrics != null) "  · lyrics" else "", color = Sub, fontSize = 12.sp, maxLines = 1)
+                    }
+                    Box {
+                        IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "More", tint = Sub) }
+                        DropdownMenu(menu, { menu = false }) {
+                            DropdownMenuItem({ Text("Remove & blacklist") }, { menu = false; confirm = t }, leadingIcon = { Icon(Icons.Rounded.Block, null) })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    confirm?.let { t ->
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            title = { Text("Remove “${t.title}”?") },
+            text = { Text("It disappears from Starlight and stays out on every future scan or re-categorisation. The file itself is not deleted. You can undo this under Organise → Blacklist.") },
+            confirmButton = { TextButton({ repo.blacklist(t); confirm = null }) { Text("Remove & blacklist", color = Pink) } },
+            dismissButton = { TextButton({ confirm = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+// ---------- Player ----------
+@Composable
+private fun PlayerScreen(player: PlayerUi, t: Track, onBack: () -> Unit, onLyrics: () -> Unit) {
+    val c = player.c
+    val pos = position(c, false)
+    val dur = c.duration.takeIf { it > 0 } ?: t.durationMs
+    Box(Modifier.fillMaxSize().background(Night1)) {
+        DynamicBackground(t.path)
+        Column(Modifier.fillMaxSize().systemBarsPadding().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Row(Modifier.fillMaxWidth()) {
+                IconButton(onBack) { Icon(Icons.Rounded.KeyboardArrowDown, "Close", tint = Color.White) }
+            }
+            Spacer(Modifier.weight(1f))
+            Cover(t.path, Modifier.fillMaxWidth().aspectRatio(1f), 20.dp)
+            Spacer(Modifier.height(28.dp))
+            Text(t.title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
+            Text("${t.artist} — ${t.album}", color = Sub, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
+            Slider(
+                value = if (dur > 0) pos.toFloat() / dur else 0f, onValueChange = { c.seekTo((it * dur).toLong()) },
+                colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = Color.White.copy(alpha = 0.2f)),
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(fmt(pos), color = Sub, fontSize = 12.sp); Text(fmt(dur), color = Sub, fontSize = 12.sp)
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                IconButton({ c.seekToPrevious() }) { Icon(Icons.Rounded.SkipPrevious, "Previous", tint = Color.White, modifier = Modifier.size(36.dp)) }
+                Box(Modifier.size(72.dp).clip(CircleShape).background(Color.White).tap { if (player.playing) c.pause() else c.play() }, Alignment.Center) {
+                    Icon(if (player.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (player.playing) "Pause" else "Play", tint = Night1, modifier = Modifier.size(40.dp))
+                }
+                IconButton({ c.seekToNext() }) { Icon(Icons.Rounded.SkipNext, "Next", tint = Color.White, modifier = Modifier.size(36.dp)) }
+            }
+            Spacer(Modifier.height(20.dp))
+            Row(Modifier.glass(50.dp).tap(onLyrics).padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Lyrics, null, tint = Color.White); Spacer(Modifier.width(8.dp)); Text("Lyrics", color = Color.White, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.weight(1f))
+        }
+    }
+}
+
+private fun fmt(ms: Long) = "%d:%02d".format(ms / 60000, ms / 1000 % 60)
+
+// ---------- Organise ----------
+@Composable
+private fun Organise(repo: Repo) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var granted by remember { mutableStateOf(Environment.isExternalStorageManager()) }
+    // Re-check after returning from the system settings page.
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) granted = Environment.isExternalStorageManager() }
+        owner.lifecycle.addObserver(o); onDispose { owner.lifecycle.removeObserver(o) }
+    }
+    val notif = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    LaunchedEffect(Unit) { if (Build.VERSION.SDK_INT >= 33) notif.launch(Manifest.permission.POST_NOTIFICATIONS) }
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { it?.let(repo::export) }
+    val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(repo::apply) }
+    var showBlocked by remember { mutableStateOf(false) }
+    val busy = repo.busy != null
+    val sorted = repo.lib.tracks.count { it.categorised }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp, 0.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        repo.busy?.let {
+            Row(Modifier.fillMaxWidth().glass().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(20.dp), color = Lavender, strokeWidth = 2.dp); Spacer(Modifier.width(12.dp)); Text(it, color = Color.White)
+            }
+        } ?: repo.message?.let {
+            Text(it, color = Color.White, modifier = Modifier.fillMaxWidth().glass().tap { repo.message = null }.padding(16.dp))
+        }
+        if (!granted) Step("!", "Allow file access", "Starlight needs “All files access” to find your music and move it into album folders.", "Open settings", true) {
+            ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${ctx.packageName}")))
+        }
+        Step("1", "Scan your music", "${repo.lib.tracks.size} songs in library, $sorted sorted. Ringtones, recordings, podcasts and clips under 30 s are ignored.", "Scan", granted && !busy) { repo.scan() }
+        Step("2", "Send to Claude", "Save starlight-library.json and send it to Claude. The file explains to Claude what to do.", "Save file", repo.lib.tracks.isNotEmpty() && !busy) { export.launch("starlight-library.json") }
+        Step("3", "Apply Claude's plan", "Open the starlight-plan.json Claude sends back. Songs move to Music/Artist/Album/ and synced lyrics are downloaded.", "Open plan", granted && repo.lib.tracks.isNotEmpty() && !busy) { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
+        Step("4", "Review", "Open any album in Library. Use ⋮ → Remove & blacklist to drop a song for good: future scans and plans skip it.", null, false) {}
+
+        Column(Modifier.fillMaxWidth().glass().padding(16.dp)) {
+            Row(Modifier.fillMaxWidth().tap { showBlocked = !showBlocked }, verticalAlignment = Alignment.CenterVertically) {
+                Text("Blacklist (${repo.lib.blacklist.size})", color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Icon(if (showBlocked) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, tint = Sub)
+            }
+            if (showBlocked) repo.lib.blacklist.forEach { b ->
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(b.name, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(b.reason, color = Sub, fontSize = 12.sp)
+                    }
+                    TextButton({ repo.unblock(b) }) { Text("Restore", color = Lavender) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Step(n: String, title: String, body: String, action: String?, enabled: Boolean, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().glass().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(30.dp).clip(CircleShape).background(Lavender.copy(alpha = 0.2f)), Alignment.Center) {
+            Text(n, color = Lavender, fontWeight = FontWeight.Bold)
+        }
+        Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
+            Text(title, color = Color.White, fontWeight = FontWeight.SemiBold)
+            Text(body, color = Sub, fontSize = 13.sp)
+        }
+        if (action != null) Button(onClick, enabled = enabled, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Night1)) { Text(action) }
+    }
+}

@@ -1,0 +1,86 @@
+package dev.starlight.music
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+val json = Json { ignoreUnknownKeys = true; explicitNulls = false; prettyPrint = true; isLenient = true }
+
+/** A music file the app knows about. `id` is a content fingerprint, so it survives moves and renames. */
+@Serializable
+data class Track(
+    val id: String,
+    val path: String,
+    val title: String,
+    val artist: String = "Unknown Artist",
+    val album: String = "Unknown Album",
+    val albumArtist: String? = null,
+    val trackNumber: Int = 0,
+    val disc: Int = 1,
+    val year: Int? = null,
+    val genre: String? = null,
+    val durationMs: Long = 0,
+    val lyrics: String? = null,
+    val categorised: Boolean = false,
+) {
+    val albumKey get() = if (categorised) "${albumArtist ?: artist}\u0000$album" else UNSORTED
+}
+
+const val UNSORTED = "\u0000unsorted"
+
+@Serializable
+data class Blocked(val id: String, val name: String, val reason: String = "Removed by you")
+
+@Serializable
+data class Library(val tracks: List<Track> = emptyList(), val blacklist: List<Blocked> = emptyList())
+
+// ---- File the app writes for Claude ----
+@Serializable
+data class ExportTrack(
+    val id: String,
+    val fileName: String,
+    val folder: String,
+    val title: String?,
+    val artist: String?,
+    val album: String?,
+    val trackNumber: Int?,
+    val durationSec: Long,
+    val alreadySorted: Boolean,
+)
+
+@Serializable
+data class ExportFile(
+    val format: String = "starlight-library/1",
+    val instructions: String = CLAUDE_INSTRUCTIONS,
+    val tracks: List<ExportTrack>,
+)
+
+// ---- File Claude writes back for the app ----
+@Serializable
+data class PlanTrack(
+    val id: String,
+    val title: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val albumArtist: String? = null,
+    val trackNumber: Int? = null,
+    val disc: Int? = null,
+    val year: Int? = null,
+    val genre: String? = null,
+    val lyrics: String? = null,
+    val notMusic: Boolean = false,
+)
+
+@Serializable
+data class Plan(val format: String = "starlight-plan/1", val tracks: List<PlanTrack>)
+
+const val CLAUDE_INSTRUCTIONS = """You are organising a music library for the Starlight Android app.
+For every entry in "tracks", work out the real song from fileName, folder, the existing tags and durationSec.
+Reply with ONE downloadable JSON file named starlight-plan.json, in exactly this shape:
+{"format":"starlight-plan/1","tracks":[{"id":"<unchanged id>","title":"","artist":"","album":"","albumArtist":"","trackNumber":1,"disc":1,"year":2020,"genre":"","notMusic":false}]}
+Rules:
+- Keep every id exactly as given. Include one entry per track.
+- album = the official release the song first appeared on (the single's name if it was only a single).
+- albumArtist = the album's main artist, so featured artists do not split an album.
+- notMusic = true for voice memos, call recordings, podcasts, audiobooks, sound effects and other non-music audio. The app will ignore those files.
+- Leave out any field you are not confident about.
+- "lyrics" is optional. Only include lyrics you may reproduce (e.g. public domain or the user's own songs), in LRC format ([mm:ss.xx]line) if you know the timings. Otherwise leave it out: the app downloads synced lyrics from LRCLIB using the clean title/artist/album you give it."""
