@@ -102,10 +102,15 @@ class Repo(private val ctx: Context) {
                 durationSec = it.durationMs / 1000, alreadySorted = it.categorised,
             )
         })
-        ctx.contentResolver.openOutputStream(uri, "wt")!!.use {
-            it.write(json.encodeToString(ExportFile.serializer(), out).toByteArray())
-        }
-        "Saved ${out.tracks.size} songs. Send this file to Claude."
+        val bytes = json.encodeToString(ExportFile.serializer(), out).toByteArray()
+        // Some providers reject "wt" (truncate); a freshly created document is empty anyway, so "w" is safe.
+        val stream = runCatching { ctx.contentResolver.openOutputStream(uri, "wt") }.getOrNull()
+            ?: ctx.contentResolver.openOutputStream(uri, "w")
+            ?: error("Could not open the file for writing")
+        stream.use { it.write(bytes); it.flush() }
+        val written = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes().size } ?: -1
+        check(written == bytes.size) { "File came out ${written.coerceAtLeast(0)} bytes, expected ${bytes.size}. Try saving to Downloads." }
+        "Saved ${out.tracks.size} songs (${bytes.size / 1024 + 1} KB). Send this file to Claude."
     }
 
     // ---------- Apply Claude's plan ----------
