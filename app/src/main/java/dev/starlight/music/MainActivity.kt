@@ -42,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,10 +67,26 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val repo = (application as App).repo
+        if (savedInstanceState == null) receive(intent)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Lavender, secondary = Pink, surface = Night2, background = Night1)) {
                 controller?.let { App(repo, it) } ?: Starfield()
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receive(intent)
+    }
+
+    /** A plan shared or opened from another app (e.g. Claude): as a file, or as pasted text. */
+    private fun receive(i: Intent?) {
+        val repo = (application as App).repo
+        when (i?.action) {
+            Intent.ACTION_VIEW -> i.data?.let(repo::apply)
+            Intent.ACTION_SEND -> androidx.core.content.IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let(repo::apply)
+                ?: i.getStringExtra(Intent.EXTRA_TEXT)?.let(repo::applyText)
         }
     }
 
@@ -185,6 +202,11 @@ private fun Home(repo: Repo, player: PlayerUi, now: Track?, onAlbum: (String) ->
                 }
             }
             Spacer(Modifier.height(12.dp))
+            if (tab == 0) repo.busy?.let {
+                Row(Modifier.padding(16.dp, 0.dp, 16.dp, 12.dp).fillMaxWidth().glass(16.dp).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(16.dp), color = Lavender, strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text(it, color = Color.White, fontSize = 13.sp)
+                }
+            }
             Box(Modifier.weight(1f)) {
                 if (tab == 0) LibraryGrid(repo, onAlbum) else Organise(repo)
             }
@@ -196,7 +218,7 @@ private fun Home(repo: Repo, player: PlayerUi, now: Track?, onAlbum: (String) ->
 @Composable
 private fun LibraryGrid(repo: Repo, onAlbum: (String) -> Unit) {
     val albums = remember(repo.lib.tracks) {
-        repo.lib.tracks.groupBy { it.albumKey }.entries
+        repo.lib.tracks.visible().groupBy { it.albumKey }.entries
             .sortedWith(compareBy({ it.key == UNSORTED }, { it.key.lowercase() }))
     }
     if (albums.isEmpty()) {
@@ -209,11 +231,15 @@ private fun LibraryGrid(repo: Repo, onAlbum: (String) -> Unit) {
     ) {
         items(albums, key = { it.key }) { (key, list) ->
             val first = list.first()
+            val incomplete = key != UNSORTED && list.isIncomplete()
             Column(Modifier.tap { onAlbum(key) }) {
-                Cover(first.path, Modifier.fillMaxWidth().aspectRatio(1f))
+                Cover(first.path, Modifier.fillMaxWidth().aspectRatio(1f).graphicsLayer { alpha = if (incomplete) 0.55f else 1f })
                 Spacer(Modifier.height(8.dp))
-                Text(if (key == UNSORTED) "Unsorted" else first.album, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(if (key == UNSORTED) "${list.size} songs" else first.albumArtist ?: first.artist, color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (key == UNSORTED) "Unsorted" else first.album, color = if (incomplete) Color.White.copy(alpha = 0.45f) else Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    when { key == UNSORTED -> "${list.size} songs"; incomplete -> "Incomplete · ${list.size} of ${first.trackTotal ?: list.firstNotNullOf { it.trackTotal }}"; else -> first.albumArtist ?: first.artist },
+                    color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -239,7 +265,7 @@ private fun MiniPlayer(player: PlayerUi, t: Track, onOpen: () -> Unit) {
 // ---------- Album ----------
 @Composable
 private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, onBack: () -> Unit, onPlayer: () -> Unit) {
-    val list = repo.lib.tracks.filter { it.albumKey == key }.sortedWith(compareBy({ it.disc }, { it.trackNumber }, { it.title }))
+    val list = repo.lib.tracks.visible().filter { it.albumKey == key }.sortedWith(compareBy({ it.disc }, { it.trackNumber }, { it.title }))
     var confirm by remember { mutableStateOf<Track?>(null) }
     LaunchedEffect(list.isEmpty()) { if (list.isEmpty()) onBack() }
     if (list.isEmpty()) return
@@ -252,7 +278,9 @@ private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, 
                 Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Cover(head.path, Modifier.fillMaxWidth(0.7f).aspectRatio(1f), 18.dp)
                     Spacer(Modifier.height(16.dp))
-                    Text(if (key == UNSORTED) "Unsorted" else head.album, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    val incomplete = key != UNSORTED && list.isIncomplete()
+                    Text(if (key == UNSORTED) "Unsorted" else head.album, color = if (incomplete) Color.White.copy(alpha = 0.45f) else Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    if (incomplete) Text("Incomplete · ${list.size} of ${list.firstNotNullOf { it.trackTotal }} tracks", color = Pink.copy(alpha = 0.8f), fontSize = 13.sp)
                     Text(if (key == UNSORTED) "Not categorised yet" else listOfNotNull(head.albumArtist ?: head.artist, head.year?.toString()).joinToString(" · "), color = Sub)
                     Spacer(Modifier.height(16.dp))
                     Button({ player.play(list, 0); onPlayer() }, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Night1)) {
@@ -378,7 +406,7 @@ private fun Organise(repo: Repo) {
             }
         }
         if (repo.lib.tracks.isNotEmpty()) TextButton({ export.launch("starlight-library.json") }, enabled = !busy) { Text("Or save the file instead", color = Lavender) }
-        Step("3", "Apply Claude's plan", "Open the starlight-plan.json Claude sends back. Songs move to Music/Artist/Album/ and synced lyrics are downloaded.", "Open plan", granted && repo.lib.tracks.isNotEmpty() && !busy) { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
+        Step("3", "Apply Claude's plan", "In the Claude app, share starlight-plan.json to Starlight, or open it here. Your files stay where they are; synced lyrics are downloaded.", "Open plan", repo.lib.tracks.isNotEmpty() && !busy) { import.launch(arrayOf("*/*")) }
         Step("4", "Review", "Open any album in Library. Use ⋮ → Remove & blacklist to drop a song for good: future scans and plans skip it.", null, false) {}
 
         Column(Modifier.fillMaxWidth().glass().padding(16.dp)) {

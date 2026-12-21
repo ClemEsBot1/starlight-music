@@ -15,10 +15,21 @@ class LogicTest {
 
     @Test fun plainLyricsAreNotSynced() = assertNull(parseLrc("just words\nno tags"))
 
-    @Test fun safeFileNames() {
-        assertEquals("AC_DC", Repo.safe("AC/DC"))
-        assertEquals("What_", Repo.safe("What?..."))
-        assertEquals("_", Repo.safe("   "))
+    @Test fun mergeAppliesMetadataWithoutMoving() {
+        val lib = Library(listOf(Track("a", "/x/a.mp3", "a"), Track("b", "/x/b.mp3", "b"), Track("c", "/x/c.mp3", "c")))
+        val plan = Repo.parsePlan("""Here you go: {"tracks":[{"id":"a","album":"X","trackNumber":1,"trackTotal":3},
+            {"id":"b","album":"X","trackNumber":1,"trackTotal":3,"title":"a"},{"id":"c","notMusic":true},{"id":"zz"}]}""")
+        val (out, msg) = Repo.merge(lib, plan)
+        assertEquals("/x/a.mp3", out.tracks.first { it.id == "a" }.path)
+        assertEquals(listOf("c"), out.blacklist.map { it.id })
+        assertEquals("Sorted 2 songs. Ignored 1 non-music. 1 not in library.", msg)
+        // a and b are the same song in the same slot: one is hidden; album has 1 of 3 so it is incomplete.
+        assertEquals(1, out.tracks.visible().size)
+        assertEquals(true, out.tracks.isIncomplete())
+    }
+
+    @Test(expected = IllegalStateException::class) fun mergeRejectsForeignPlan() {
+        Repo.merge(Library(listOf(Track("a", "/a", "a"))), Plan(tracks = listOf(PlanTrack("nope"))))
     }
 
     @Test fun planToleratesCodeFenceAndUnknownKeys() {

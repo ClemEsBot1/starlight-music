@@ -15,6 +15,7 @@ data class Track(
     val album: String = "Unknown Album",
     val albumArtist: String? = null,
     val trackNumber: Int = 0,
+    val trackTotal: Int? = null,
     val disc: Int = 1,
     val year: Int? = null,
     val genre: String? = null,
@@ -23,6 +24,17 @@ data class Track(
     val categorised: Boolean = false,
 ) {
     val albumKey get() = if (categorised) "${albumArtist ?: artist}\u0000$album" else UNSORTED
+    /** Same song in the same album slot: treated as a duplicate file and hidden. */
+    val dupKey get() = if (categorised) "$albumKey|$disc|$trackNumber|${title.lowercase()}" else id
+}
+
+/** Library minus duplicate files (the first copy wins). */
+fun List<Track>.visible() = distinctBy { it.dupKey }
+
+/** An album is incomplete when Claude gave a track total and fewer distinct tracks are present. */
+fun List<Track>.isIncomplete(): Boolean {
+    val total = firstNotNullOfOrNull { it.trackTotal } ?: return false
+    return visible().size < total
 }
 
 const val UNSORTED = "\u0000unsorted"
@@ -63,6 +75,7 @@ data class PlanTrack(
     val album: String? = null,
     val albumArtist: String? = null,
     val trackNumber: Int? = null,
+    val trackTotal: Int? = null,
     val disc: Int? = null,
     val year: Int? = null,
     val genre: String? = null,
@@ -76,10 +89,12 @@ data class Plan(val format: String = "starlight-plan/1", val tracks: List<PlanTr
 const val CLAUDE_INSTRUCTIONS = """You are organising a music library for the Starlight Android app.
 For every entry in "tracks", work out the real song from fileName, folder, the existing tags and durationSec.
 Reply with ONE downloadable JSON file named starlight-plan.json, in exactly this shape:
-{"format":"starlight-plan/1","tracks":[{"id":"<unchanged id>","title":"","artist":"","album":"","albumArtist":"","trackNumber":1,"disc":1,"year":2020,"genre":"","notMusic":false}]}
+{"format":"starlight-plan/1","tracks":[{"id":"<unchanged id>","title":"","artist":"","album":"","albumArtist":"","trackNumber":1,"trackTotal":12,"disc":1,"year":2020,"genre":"","notMusic":false}]}
 Rules:
 - Keep every id exactly as given. Include one entry per track.
 - album = the official release the song first appeared on (the single's name if it was only a single).
+- trackNumber and trackTotal follow that release's official tracklist (look it up if you can); trackTotal = number of tracks on the release. The app greys out albums that are missing tracks.
+- Duplicate files of the same song: give them identical fields; the app hides the extra copies.
 - albumArtist = the album's main artist, so featured artists do not split an album.
 - notMusic = true for voice memos, call recordings, podcasts, audiobooks, sound effects and other non-music audio. The app will ignore those files.
 - Leave out any field you are not confident about.

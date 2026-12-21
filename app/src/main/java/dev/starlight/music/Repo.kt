@@ -2,9 +2,7 @@ package dev.starlight.music
 
 import android.app.Application
 import android.content.Context
-import android.media.MediaScannerConnection
 import android.net.Uri
-import android.os.Environment
 import android.provider.MediaStore.Audio.Media
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,8 +49,10 @@ class Repo(private val ctx: Context) {
         if (busy != null) return
         busy = label
         scope.launch {
-            message = runCatching { block() }.getOrElse { "Failed: ${it.message}" }
+            val msg = runCatching { block() }.getOrElse { "Failed: ${it.message}" }
+            message = msg
             busy = null
+            android.os.Handler(android.os.Looper.getMainLooper()).post { android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show() }
         }
     }
 
@@ -126,56 +126,27 @@ class Repo(private val ctx: Context) {
     }
 
     // ---------- Apply Claude's plan ----------
+    // Files are never moved or written: the plan only changes Starlight's own library data.
     fun apply(uri: Uri) = job("Reading plan…") {
-        val text = ctx.contentResolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() }
-        // Claude may wrap the JSON in a ```json fence; take the outermost object.
-        val plan = json.decodeFromString(Plan.serializer(), text.substring(text.indexOf('{'), text.lastIndexOf('}') + 1))
-        val root = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
-        val byId = lib.tracks.associateBy { it.id }.toMutableMap()
-        val blacklist = lib.blacklist.toMutableList()
-        var moved = 0; var lyrics = 0; var ignored = 0; var unknown = 0; var failed = 0
-        val scanPaths = mutableListOf<String>()
+        applyNow(ctx.contentResolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() })
+    }
 
-        plan.tracks.forEachIndexed { i, p ->
-            busy = "Organising ${i + 1}/${plan.tracks.size}"
-            val t = byId[p.id] ?: run { unknown++; return@forEachIndexed }
-            if (p.notMusic) {
-                byId.remove(t.id)
-                blacklist += Blocked(t.id, File(t.path).name, "Not music (Claude)")
-                ignored++
-                return@forEachIndexed
-            }
-            runCatching {
-                var u = t.copy(
-                    title = p.title ?: t.title, artist = p.artist ?: t.artist, album = p.album ?: t.album,
-                    albumArtist = p.albumArtist ?: t.albumArtist, trackNumber = p.trackNumber ?: t.trackNumber,
-                    disc = p.disc ?: t.disc, year = p.year ?: t.year, genre = p.genre ?: t.genre, categorised = true,
-                )
-                val src = File(t.path)
-                val num = if (u.trackNumber > 0) "%02d - ".format(u.trackNumber) else ""
-                val dst = File(root, "${safe(u.albumArtist ?: u.artist)}/${safe(u.album)}/$num${safe(u.title)}.${src.extension}")
-                val newFile = move(src, dst)
-                if (newFile.path != src.path) { moved++; scanPaths += src.path; scanPaths += newFile.path }
-                u = u.copy(path = newFile.path)
+    fun applyText(text: String) = job("Reading plan…") { applyNow(text) }
 
-                val lrc = p.lyrics ?: u.lyrics ?: fetchLyrics(u)
-                if (lrc != null) {
-                    lyrics++
-                    u = u.copy(lyrics = lrc)
-                    File(newFile.parent, newFile.nameWithoutExtension + ".lrc").writeText(lrc)
-                }
-                byId[t.id] = u
-            }.onFailure { failed++ }
-            if (i % 10 == 9) save(Library(byId.values.toList(), blacklist))
+    private fun applyNow(text: String): String {
+        val (merged, summary) = merge(lib, parsePlan(text))
+        save(merged)
+        // Lyrics: fetch for every sorted track still missing them, saving as we go.
+        val todo = merged.tracks.filter { it.categorised && it.lyrics == null }
+        var found = 0
+        todo.forEachIndexed { i, t ->
+            busy = "Finding lyrics ${i + 1}/${todo.size}"
+            val lrc = fetchLyrics(t) ?: return@forEachIndexed
+            found++
+            val cur = lib
+            save(cur.copy(tracks = cur.tracks.map { if (it.id == t.id) it.copy(lyrics = lrc) else it }))
         }
-        save(Library(byId.values.toList(), blacklist))
-        if (scanPaths.isNotEmpty()) MediaScannerConnection.scanFile(ctx, scanPaths.toTypedArray(), null, null)
-        buildString {
-            append("Sorted ${plan.tracks.size - unknown - ignored - failed} songs, moved $moved, lyrics for $lyrics.")
-            if (ignored > 0) append(" Ignored $ignored non-music.")
-            if (unknown > 0) append(" $unknown ids not found.")
-            if (failed > 0) append(" $failed failed.")
-        }
+        return "$summary Lyrics found for $found of ${todo.size}."
     }
 
     // ---------- Blacklist ----------
@@ -186,19 +157,6 @@ class Repo(private val ctx: Context) {
     fun unblock(b: Blocked) = save(lib.copy(blacklist = lib.blacklist.filter { it.id != b.id }))
 
     // ---------- helpers ----------
-    private fun move(src: File, dst: File): File {
-        if (src.canonicalPath == dst.canonicalPath) return src
-        dst.parentFile!!.mkdirs()
-        var target = dst
-        var n = 2
-        while (target.exists()) target = File(dst.parent, "${dst.nameWithoutExtension} (${n++}).${dst.extension}")
-        if (!src.renameTo(target)) { // different volume (SD card): copy then delete
-            src.copyTo(target)
-            src.delete()
-        }
-        return target
-    }
-
     private fun open(url: String) = (URL(url).openConnection() as HttpURLConnection).apply {
         setRequestProperty("User-Agent", "Starlight Music Android")
         connectTimeout = 8000; readTimeout = 15000
@@ -279,7 +237,40 @@ class Repo(private val ctx: Context) {
             return md.digest().take(10).joinToString("") { "%02x".format(it) }
         }
 
-        fun safe(s: String) = s.replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1F]"), "_").trim().trimEnd('.').take(80).ifBlank { "_" }
+        /** Claude may wrap the JSON in a ```json fence or add prose; take the outermost object. */
+        fun parsePlan(text: String): Plan {
+            val a = text.indexOf('{'); val b = text.lastIndexOf('}')
+            require(a >= 0 && b > a) { "That file is not a Starlight plan." }
+            return json.decodeFromString(Plan.serializer(), text.substring(a, b + 1))
+        }
+
+        /** Pure: applies plan metadata to the library. Returns the new library and a summary line. */
+        fun merge(lib: Library, plan: Plan): Pair<Library, String> {
+            val byId = lib.tracks.associateBy { it.id }.toMutableMap()
+            val blacklist = lib.blacklist.toMutableList()
+            var sorted = 0; var ignored = 0; var unknown = 0
+            for (p in plan.tracks) {
+                val t = byId[p.id] ?: run { unknown++; null } ?: continue
+                if (p.notMusic) {
+                    byId.remove(t.id); blacklist += Blocked(t.id, File(t.path).name, "Not music (Claude)"); ignored++
+                    continue
+                }
+                byId[t.id] = t.copy(
+                    title = p.title ?: t.title, artist = p.artist ?: t.artist, album = p.album ?: t.album,
+                    albumArtist = p.albumArtist ?: t.albumArtist, trackNumber = p.trackNumber ?: t.trackNumber,
+                    trackTotal = p.trackTotal ?: t.trackTotal, disc = p.disc ?: t.disc, year = p.year ?: t.year,
+                    genre = p.genre ?: t.genre, lyrics = p.lyrics ?: t.lyrics, categorised = true,
+                )
+                sorted++
+            }
+            check(sorted + ignored > 0) { "None of the plan's ${plan.tracks.size} songs match your library. Scan again and send Claude a fresh file." }
+            val msg = buildString {
+                append("Sorted $sorted songs.")
+                if (ignored > 0) append(" Ignored $ignored non-music.")
+                if (unknown > 0) append(" $unknown not in library.")
+            }
+            return Library(byId.values.toList(), blacklist) to msg
+        }
 
         private fun String?.clean() = this?.takeIf { it.isNotBlank() && it != "<unknown>" }
     }
