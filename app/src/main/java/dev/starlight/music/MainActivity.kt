@@ -56,6 +56,7 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -338,6 +339,7 @@ private fun Organise(repo: Repo) {
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { it?.let(repo::export) }
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(repo::apply) }
     var showBlocked by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val busy = repo.busy != null
     val sorted = repo.lib.tracks.count { it.categorised }
 
@@ -353,7 +355,16 @@ private fun Organise(repo: Repo) {
             ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${ctx.packageName}")))
         }
         Step("1", "Scan your music", "${repo.lib.tracks.size} songs in library, $sorted sorted. Ringtones, recordings, podcasts and clips under 30 s are ignored.", "Scan", granted && !busy) { repo.scan() }
-        Step("2", "Send to Claude", "Save starlight-library.json and send it to Claude. The file explains to Claude what to do.", "Save file", repo.lib.tracks.isNotEmpty() && !busy) { export.launch("starlight-library.json") }
+        Step("2", "Send to Claude", "Share starlight-library.json straight to the Claude app (or save it). The file explains to Claude what to do.", "Share", repo.lib.tracks.isNotEmpty() && !busy) {
+            scope.launch {
+                val uri = repo.shareFile()
+                val send = Intent(Intent.ACTION_SEND).setType("application/json").putExtra(Intent.EXTRA_STREAM, uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                send.clipData = android.content.ClipData.newRawUri("starlight-library.json", uri)
+                ctx.startActivity(Intent.createChooser(send, "Send library to Claude"))
+            }
+        }
+        if (repo.lib.tracks.isNotEmpty()) TextButton({ export.launch("starlight-library.json") }, enabled = !busy) { Text("Or save the file instead", color = Lavender) }
         Step("3", "Apply Claude's plan", "Open the starlight-plan.json Claude sends back. Songs move to Music/Artist/Album/ and synced lyrics are downloaded.", "Open plan", granted && repo.lib.tracks.isNotEmpty() && !busy) { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
         Step("4", "Review", "Open any album in Library. Use ⋮ → Remove & blacklist to drop a song for good: future scans and plans skip it.", null, false) {}
 

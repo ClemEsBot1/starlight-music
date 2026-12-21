@@ -91,7 +91,7 @@ class Repo(private val ctx: Context) {
     }
 
     // ---------- Export for Claude ----------
-    fun export(uri: Uri) = job("Writing file…") {
+    private fun exportJson(): Pair<ByteArray, Int> {
         val out = ExportFile(tracks = lib.tracks.map {
             val f = File(it.path)
             ExportTrack(
@@ -102,7 +102,19 @@ class Repo(private val ctx: Context) {
                 durationSec = it.durationMs / 1000, alreadySorted = it.categorised,
             )
         })
-        val bytes = json.encodeToString(ExportFile.serializer(), out).toByteArray()
+        return json.encodeToString(ExportFile.serializer(), out).toByteArray() to out.tracks.size
+    }
+
+    /** Writes the export into app cache and returns a shareable content:// URI (no file picker involved). */
+    suspend fun shareFile(): Uri = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val f = File(ctx.cacheDir, "share/starlight-library.json")
+        f.parentFile!!.mkdirs()
+        f.writeBytes(exportJson().first)
+        androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f)
+    }
+
+    fun export(uri: Uri) = job("Writing file…") {
+        val (bytes, count) = exportJson()
         // Some providers reject "wt" (truncate); a freshly created document is empty anyway, so "w" is safe.
         val stream = runCatching { ctx.contentResolver.openOutputStream(uri, "wt") }.getOrNull()
             ?: ctx.contentResolver.openOutputStream(uri, "w")
@@ -110,7 +122,7 @@ class Repo(private val ctx: Context) {
         stream.use { it.write(bytes); it.flush() }
         val written = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes().size } ?: -1
         check(written == bytes.size) { "File came out ${written.coerceAtLeast(0)} bytes, expected ${bytes.size}. Try saving to Downloads." }
-        "Saved ${out.tracks.size} songs (${bytes.size / 1024 + 1} KB). Send this file to Claude."
+        "Saved $count songs (${bytes.size / 1024 + 1} KB). Send this file to Claude."
     }
 
     // ---------- Apply Claude's plan ----------
