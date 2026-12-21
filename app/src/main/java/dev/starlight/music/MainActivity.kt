@@ -152,6 +152,8 @@ private fun App(repo: Repo, controller: MediaController) {
 @Composable
 private fun Home(repo: Repo, player: PlayerUi, now: Track?, onAlbum: (String) -> Unit, onPlayer: () -> Unit) {
     var tab by rememberSaveable { mutableIntStateOf(if (repo.lib.tracks.isEmpty()) 1 else 0) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) { repo.checkUpdate() }
     Box(Modifier.fillMaxSize()) {
         Starfield()
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -169,6 +171,17 @@ private fun Home(repo: Repo, player: PlayerUi, now: Track?, onAlbum: (String) ->
                             .background(if (sel) Lavender else Color.White.copy(alpha = 0.08f))
                             .tap { tab = i }.padding(horizontal = 18.dp, vertical = 8.dp),
                     )
+                }
+            }
+            repo.update?.let { u ->
+                Row(Modifier.padding(16.dp, 12.dp, 16.dp, 0.dp).fillMaxWidth().glass(16.dp).padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.SystemUpdate, null, tint = Lavender)
+                    Text(repo.busy?.takeIf { it.startsWith("Downloading") } ?: "Starlight ${u.version} is available", color = Color.White, modifier = Modifier.weight(1f).padding(horizontal = 12.dp))
+                    TextButton({
+                        // Android asks once per app before it may install updates.
+                        if (ctx.packageManager.canRequestPackageInstalls()) repo.installUpdate(u)
+                        else ctx.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${ctx.packageName}")))
+                    }, enabled = repo.busy == null) { Text("Update", color = Lavender, fontWeight = FontWeight.Bold) }
                 }
             }
             Spacer(Modifier.height(12.dp))

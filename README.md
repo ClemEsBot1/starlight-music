@@ -32,6 +32,10 @@ Every field except `id` is optional. `lyrics` (LRC or plain text) is optional to
 
 Download the latest APK from [Releases](../../releases). You need Android 11 or newer. On first launch, grant **All files access**: Starlight needs it to move your files.
 
+## Updates
+
+On launch, Starlight checks this repo's latest release. When a newer one exists, a banner offers **Update**: Starlight downloads the APK and opens Android's installer. The first time, Android asks you to allow Starlight to install apps.
+
 ## Build
 
 ```sh

@@ -199,13 +199,57 @@ class Repo(private val ctx: Context) {
         return target
     }
 
+    private fun open(url: String) = (URL(url).openConnection() as HttpURLConnection).apply {
+        setRequestProperty("User-Agent", "Starlight Music Android")
+        connectTimeout = 8000; readTimeout = 15000
+    }
+
+    private fun get(url: String): String? = runCatching {
+        val c = open(url)
+        if (c.responseCode != 200) null else c.inputStream.bufferedReader().readText()
+    }.getOrNull()
+
+    // ---------- In-app update (from GitHub Releases) ----------
+    data class Update(val version: String, val code: Long, val url: String)
+    var update by mutableStateOf<Update?>(null)
+        private set
+
+    private val installedCode get() = ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode
+
+    /** Release tags are v0.1.<run_number> and versionCode = run_number, so the tag's last number is comparable. */
+    fun checkUpdate() = scope.launch {
+        val o = get(RELEASES)?.let(::JSONObject) ?: return@launch
+        val tag = o.optString("tag_name")
+        val code = tag.substringAfterLast('.').toLongOrNull() ?: return@launch
+        val assets = o.getJSONArray("assets")
+        val apk = (0 until assets.length()).map { assets.getJSONObject(it) }.firstOrNull { it.getString("name").endsWith(".apk") } ?: return@launch
+        update = if (code > installedCode) Update(tag.removePrefix("v"), code, apk.getString("browser_download_url")) else null
+    }
+
+    fun installUpdate(u: Update) = job("Downloading update…") {
+        val f = File(ctx.cacheDir, "share/update.apk").apply { parentFile!!.mkdirs() }
+        val c = open(u.url)
+        check(c.responseCode == 200) { "Download failed (HTTP ${c.responseCode})" }
+        val total = c.contentLengthLong
+        c.inputStream.use { inp ->
+            f.outputStream().use { out ->
+                val buf = ByteArray(65536); var done = 0L
+                while (true) {
+                    val n = inp.read(buf); if (n < 0) break
+                    out.write(buf, 0, n); done += n
+                    if (total > 0) busy = "Downloading update… ${done * 100 / total}%"
+                }
+            }
+        }
+        val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f)
+        ctx.startActivity(
+            android.content.Intent(android.content.Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        "Installing Starlight ${u.version}…"
+    }
+
     private fun fetchLyrics(t: Track): String? {
-        fun get(url: String): String? = runCatching {
-            val c = URL(url).openConnection() as HttpURLConnection
-            c.setRequestProperty("User-Agent", "Starlight Music Android")
-            c.connectTimeout = 8000; c.readTimeout = 8000
-            if (c.responseCode != 200) null else c.inputStream.bufferedReader().readText()
-        }.getOrNull()
         fun JSONObject.lyr() = listOf("syncedLyrics", "plainLyrics")
             .firstNotNullOfOrNull { k -> if (isNull(k)) null else optString(k).ifBlank { null } }
         fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
@@ -222,6 +266,7 @@ class Repo(private val ctx: Context) {
 
     companion object {
         const val LRCLIB = "https://lrclib.net/api"
+        const val RELEASES = "https://api.github.com/repos/ClemEsBot1/starlight-music/releases/latest"
         val NON_MUSIC_DIRS = listOf(
             "/Recordings/", "/Call", "/Voice Recorder/", "/WhatsApp", "/Telegram/", "/Notifications/",
             "/Ringtones/", "/Alarms/", "/Podcasts/", "/Audiobooks/", "/Android/data/", "/Android/media/",
