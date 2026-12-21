@@ -55,23 +55,111 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 
-data class LyricLine(val timeMs: Long, val text: String)
+data class Word(val timeMs: Long, val text: String)
+
+/** A lyric line. [words] (with [endMs]) is present only when the lyrics carry real per-word timing. */
+data class LyricLine(val timeMs: Long, val text: String, val words: List<Word>? = null, val endMs: Long? = null)
 
 private val TAG = Regex("""\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)]""")
+private val WORD_TAG = Regex("""<(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)>""")
+private fun ms(min: String, sec: String) = min.toLong() * 60_000 + Math.round(sec.replace(':', '.').toDouble() * 1000)
 
-/** Parses LRC. Returns synced lines, or null when the text has no timestamps (plain lyrics). */
+/**
+ * Parses LRC, including word-timed ("enhanced") LRC: `[00:11.690]<00:11.690>Good <00:12.528>morning<00:13.173>`.
+ * Returns synced lines, or null when the text has no timestamps (plain lyrics).
+ */
 fun parseLrc(text: String): List<LyricLine>? {
     val out = mutableListOf<LyricLine>()
     text.lineSequence().forEach { raw ->
         val tags = TAG.findAll(raw).toList()
         if (tags.isEmpty()) return@forEach
-        val words = raw.substring(tags.last().range.last + 1).replace(Regex("<[^>]*>"), "").trim()
-        tags.forEach { m ->
-            val sec = m.groupValues[2].replace(':', '.').toDouble()
-            out += LyricLine(m.groupValues[1].toLong() * 60_000 + (sec * 1000).toLong(), words)
+        val body = raw.substring(tags.last().range.last + 1)
+        val marks = WORD_TAG.findAll(body).toList()
+        var words: List<Word>? = null
+        var end: Long? = null
+        if (marks.isNotEmpty()) {
+            words = marks.mapIndexed { i, m ->
+                Word(ms(m.groupValues[1], m.groupValues[2]), body.substring(m.range.last + 1, marks.getOrNull(i + 1)?.range?.first ?: body.length))
+            }
+            // A trailing tag with no text marks when the line ends.
+            if (words.last().text.isEmpty()) { end = words.last().timeMs; words = words.dropLast(1) }
+            if (words.isEmpty()) words = null
         }
+        val plain = WORD_TAG.replace(body, "").trim()
+        tags.forEach { m -> out += LyricLine(ms(m.groupValues[1], m.groupValues[2]), plain, words, end) }
     }
     return out.sortedBy { it.timeMs }.takeIf { it.isNotEmpty() }
+}
+
+/**
+ * Converts LRCLIB's `lyricsfile` (YAML with start_ms per word) to word-timed LRC.
+ * Only the `lines:` section is read; values may be plain, 'single' or "double" quoted.
+ */
+fun lyricsfileToLrc(yaml: String): String? {
+    fun unquote(v: String): String {
+        val t = v.trim()
+        return when {
+            t.length >= 2 && t.startsWith("'") && t.endsWith("'") -> t.substring(1, t.length - 1).replace("''", "'")
+            t.length >= 2 && t.startsWith("\"") && t.endsWith("\"") -> t.substring(1, t.length - 1).replace("\\\"", "\"").replace("\\\\", "\\")
+            else -> t
+        }
+    }
+    fun ts(ms: Long) = "%02d:%02d.%03d".format(ms / 60_000, ms / 1000 % 60, ms % 1000)
+    val out = StringBuilder()
+    var inLines = false
+    var lineIndent = -1          // indent of "- " line items; keys sit 2 deeper; anything deeper is a sub-list
+    var sub: String? = null      // which sub-list we're in ("words", "vocalist", ...)
+    var text = ""; var start = -1L; var end = -1L
+    val words = mutableListOf<Word>()
+    var wText: String? = null; var wStart = -1L
+    var last: String? = null     // "line" or "word": where a wrapped (multi-row) value continues
+    fun commitWord() { if (wText != null && wStart >= 0) words += Word(wStart, wText!!); wText = null; wStart = -1 }
+    fun flush() {
+        commitWord()
+        if (start >= 0) {
+            out.append('[').append(ts(start)).append(']')
+            if (words.isEmpty()) out.append(text)
+            else { words.forEach { out.append('<').append(ts(it.timeMs)).append('>').append(it.text) }; if (end > 0) out.append('<').append(ts(end)).append('>') }
+            out.append('\n')
+        }
+        text = ""; start = -1; end = -1; words.clear(); sub = null
+    }
+    for (raw in yaml.lines()) {
+        if (raw.isBlank()) continue
+        if (raw[0] != ' ' && raw[0] != '-') { // top-level key
+            if (inLines) flush()
+            inLines = raw.startsWith("lines:")
+            continue
+        }
+        if (!inLines) continue
+        val indent = raw.length - raw.trimStart().length
+        var c = raw.trimStart()
+        val item = c.startsWith("-")
+        if (item) c = c.removePrefix("-").trimStart()
+        if (lineIndent < 0 && item) lineIndent = indent
+        if (!item && !Regex("^[A-Za-z_]+:").containsMatchIn(c)) { // continuation of a long wrapped value
+            when (last) { "line" -> text = "$text ${unquote(c)}"; "word" -> wText = "$wText ${unquote(c)}" }
+            continue
+        }
+        last = null
+        val key = c.substringBefore(':', "").trim()
+        val value = unquote(c.substringAfter(':', ""))
+        fun lineKey() = when (key) {
+            "text" -> { text = value; last = "line" }
+            "start_ms" -> start = value.toLongOrNull() ?: -1
+            "end_ms" -> end = value.toLongOrNull() ?: -1
+            else -> sub = key
+        }
+        fun wordKey() { if (sub == "words") when (key) { "text" -> { wText = value; last = "word" }; "start_ms" -> wStart = value.toLongOrNull() ?: -1 } }
+        when {
+            item && indent == lineIndent -> { flush(); lineKey() }
+            !item && indent == lineIndent + 2 -> lineKey()
+            item && indent > lineIndent -> { if (sub == "words") commitWord(); wordKey() }
+            !item && indent > lineIndent + 2 -> wordKey()
+        }
+    }
+    flush()
+    return out.toString().takeIf { it.isNotBlank() }
 }
 
 /** Index of the line being sung at [pos], or -1 before the first line. */
@@ -114,8 +202,7 @@ fun LyricsScreen(track: Track, position: Long, onSeek: (Long) -> Unit, onClose: 
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     itemsIndexed(lines) { i, line ->
-                        val progress = if (i == active) lineProgress(line, synced?.getOrNull(i + 1)?.timeMs, position) else 0f
-                        LyricRow(line.text, i, active, synced != null, progress) { if (line.timeMs >= 0) onSeek(line.timeMs) }
+                        LyricRow(line, synced?.getOrNull(i + 1)?.timeMs, position, i, active, synced != null) { if (line.timeMs >= 0) onSeek(line.timeMs) }
                     }
                 }
             }
@@ -124,7 +211,7 @@ fun LyricsScreen(track: Track, position: Long, onSeek: (Long) -> Unit, onClose: 
 }
 
 @Composable
-private fun LyricRow(text: String, i: Int, active: Int, synced: Boolean, progress: Float, onTap: () -> Unit) {
+private fun LyricRow(line: LyricLine, nextMs: Long?, position: Long, i: Int, active: Int, synced: Boolean, onTap: () -> Unit) {
     val distance = if (synced && active >= 0) abs(i - active) else 0
     val isActive = synced && i == active
     val scale by animateFloatAsState(if (isActive || !synced) 1f else 0.94f, spring(dampingRatio = 0.8f, stiffness = 300f), label = "scale")
@@ -133,9 +220,8 @@ private fun LyricRow(text: String, i: Int, active: Int, synced: Boolean, progres
     )
     val blurDp = if (Build.VERSION.SDK_INT >= 31) (distance.coerceAtMost(4) * 1.2f).dp else 0.dp
     val style = TextStyle(fontSize = 30.sp, lineHeight = 38.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
-    val shown = text.ifBlank { "♪" }
     Text(
-        if (isActive) sungText(shown, progress) else AnnotatedString(shown),
+        if (isActive) sungText(line, nextMs, position) else AnnotatedString(line.text.ifBlank { "♪" }),
         style = style,
         modifier = Modifier
             .fillMaxWidth()
@@ -146,27 +232,31 @@ private fun LyricRow(text: String, i: Int, active: Int, synced: Boolean, progres
     )
 }
 
-/**
- * How far through [line] the singer is, 0..1. Lines run until the next timestamp, but when that gap is
- * much longer than the words need (an instrumental break), the fill finishes at a natural pace instead.
- */
-fun lineProgress(line: LyricLine, nextMs: Long?, pos: Long): Float {
-    val gap = (nextMs ?: (line.timeMs + 5000)) - line.timeMs
-    val natural = line.text.length * 80L + 500
-    val dur = if (gap > natural * 2) natural * 3 / 2 else gap
-    return ((pos - line.timeMs).toFloat() / dur.coerceAtLeast(1)).coerceIn(0f, 1f)
-}
-
 private val Dim = Color.White.copy(alpha = 0.42f)
 
-/** Text filled in reading order: sung characters white, the next one fading in, the rest dim. */
-fun sungText(text: String, progress: Float): AnnotatedString = buildAnnotatedString {
-    val pos = progress * text.length
-    val full = pos.toInt().coerceAtMost(text.length)
-    withStyle(SpanStyle(color = Color.White)) { append(text, 0, full) }
-    if (full < text.length) {
-        withStyle(SpanStyle(color = lerp(Dim, Color.White, pos - full))) { append(text[full]) }
-        withStyle(SpanStyle(color = Dim)) { append(text, full + 1, text.length) }
+/**
+ * The active line, coloured as it is sung. With word timing, each word fills across its own
+ * duration (until the next word starts), so the fill follows the singer's real pace.
+ * Without word timing the whole line lights up at once: guessing a pace looks wrong.
+ */
+fun sungText(line: LyricLine, nextMs: Long?, pos: Long): AnnotatedString = buildAnnotatedString {
+    val words = line.words
+    if (words == null) {
+        withStyle(SpanStyle(color = Color.White)) { append(line.text.ifBlank { "♪" }) }
+        return@buildAnnotatedString
+    }
+    words.forEachIndexed { i, w ->
+        val end = words.getOrNull(i + 1)?.timeMs ?: line.endMs ?: nextMs ?: (w.timeMs + 600)
+        // Cap a word's fill at 1.5 s so a held note before a pause doesn't crawl.
+        val dur = (end - w.timeMs).coerceIn(1, 1500)
+        val f = ((pos - w.timeMs).toFloat() / dur).coerceIn(0f, 1f)
+        val chars = f * w.text.length
+        val full = chars.toInt().coerceAtMost(w.text.length)
+        withStyle(SpanStyle(color = Color.White)) { append(w.text, 0, full) }
+        if (full < w.text.length) {
+            withStyle(SpanStyle(color = lerp(Dim, Color.White, chars - full))) { append(w.text[full]) }
+            withStyle(SpanStyle(color = Dim)) { append(w.text, full + 1, w.text.length) }
+        }
     }
 }
 

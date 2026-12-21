@@ -183,7 +183,7 @@ private fun App(repo: Repo, controller: MediaController) {
 private fun Home(repo: Repo, onAlbum: (String) -> Unit) {
     var tab by rememberSaveable { mutableIntStateOf(if (repo.lib.tracks.isEmpty()) 1 else 0) }
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    LaunchedEffect(Unit) { repo.checkUpdate() }
+    LaunchedEffect(Unit) { repo.checkUpdate(); repo.upgradeLyrics() }
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
             Text(
@@ -254,10 +254,10 @@ private fun LibraryGrid(repo: Repo, onAlbum: (String) -> Unit) {
 
 @Composable
 private fun MiniPlayer(player: PlayerUi, t: Track, onOpen: () -> Unit) {
-    Row(
-        Modifier.navigationBarsPadding().padding(10.dp, 6.dp, 10.dp, 10.dp).fillMaxWidth().glass(16.dp).tap(onOpen).padding(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+    val pos = position(player.c, false)
+    val dur = player.c.duration.takeIf { it > 0 } ?: t.durationMs
+    Column(Modifier.navigationBarsPadding().padding(10.dp, 6.dp, 10.dp, 10.dp).fillMaxWidth().glass(16.dp).tap(onOpen)) {
+    Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
         Cover(t.path, Modifier.size(44.dp), 8.dp)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(t.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -266,6 +266,11 @@ private fun MiniPlayer(player: PlayerUi, t: Track, onOpen: () -> Unit) {
         IconButton({ if (player.playing) player.c.pause() else player.c.play() }) {
             Icon(if (player.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (player.playing) "Pause" else "Play", tint = Color.White)
         }
+    }
+    // Song progress along the bottom edge of the bar.
+    Box(Modifier.fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.12f))) {
+        Box(Modifier.fillMaxWidth(if (dur > 0) (pos.toFloat() / dur).coerceIn(0f, 1f) else 0f).fillMaxHeight().background(Lavender))
+    }
     }
 }
 
@@ -420,7 +425,7 @@ private fun Organise(repo: Repo) {
         }
         if (repo.lib.tracks.isNotEmpty()) TextButton({ export.launch("starlight-library.json") }, enabled = !busy) { Text("Or save the file instead", color = Lavender) }
         Step("3", "Apply Claude's plan", "In the Claude app, share starlight-plan.json to Starlight, or open it here. Your files stay where they are; synced lyrics are downloaded.", "Open plan", repo.lib.tracks.isNotEmpty() && !busy) { import.launch(arrayOf("*/*")) }
-        Step("4", "Lyrics", "${repo.missingLyrics} songs without lyrics. Keep Starlight open while it searches; run it again to retry any that failed.", "Find", repo.missingLyrics > 0 && !busy) { repo.findMissingLyrics() }
+        Step("4", "Lyrics", "${repo.missingLyrics} songs need lyrics or word timing. Keep Starlight open while it searches; run it again to retry any that failed.", "Find", repo.missingLyrics > 0 && !busy) { repo.findMissingLyrics() }
         Step("5", "Review", "Open any album in Library. Use ⋮ → Remove & blacklist to drop a song for good: future scans and plans skip it.", null, false) {}
 
         Column(Modifier.fillMaxWidth().glass().padding(16.dp)) {

@@ -20,6 +20,8 @@ data class Track(
     val genre: String? = null,
     val durationMs: Long = 0,
     val lyrics: String? = null,
+    /** 2 = fetched by the word-timing aware lookup; older lyrics get re-fetched once. */
+    val lyricsVersion: Int = 0,
     val categorised: Boolean = false,
 ) {
     val albumKey get() = if (categorised) "${albumArtist ?: artist}\u0000$album" else UNSORTED

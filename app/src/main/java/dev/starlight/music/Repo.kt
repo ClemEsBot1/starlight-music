@@ -141,13 +141,17 @@ class Repo(private val ctx: Context) {
         return "$summary ${findLyrics()}"
     }
 
-    val missingLyrics get() = lib.tracks.visible().count { it.lyrics == null }
+    private fun needsLyrics(t: Track) = t.lyrics == null || t.lyricsVersion < 2
+    val missingLyrics get() = lib.tracks.visible().count(::needsLyrics)
+
+    /** One-time upgrade: lyrics fetched before word timing existed are fetched again. */
+    fun upgradeLyrics() { if (lib.tracks.any { it.lyrics != null && it.lyricsVersion < 2 }) findMissingLyrics() }
 
     fun findMissingLyrics() = job("Finding lyrics…") { findLyrics() }
 
     /** Fetches lyrics for every visible track without them, 4 at a time, saving after each batch. */
     private suspend fun findLyrics(): String {
-        val todo = lib.tracks.visible().filter { it.lyrics == null }
+        val todo = lib.tracks.visible().filter(::needsLyrics)
         var found = 0
         todo.chunked(4).forEachIndexed { b, batch ->
             busy = "Finding lyrics ${minOf((b + 1) * 4, todo.size)}/${todo.size}"
@@ -159,7 +163,7 @@ class Repo(private val ctx: Context) {
                 val cur = lib
                 // Duplicates share lyrics with the copy that was looked up.
                 val byDup = cur.tracks.filter { it.id in got }.associate { it.dupKey to got[it.id] }
-                save(cur.copy(tracks = cur.tracks.map { t -> (got[t.id] ?: byDup[t.dupKey])?.let { t.copy(lyrics = it) } ?: t }))
+                save(cur.copy(tracks = cur.tracks.map { t -> (got[t.id] ?: byDup[t.dupKey])?.let { t.copy(lyrics = it, lyricsVersion = 2) } ?: t }))
             }
         }
         return "Lyrics found for $found of ${todo.size}."
@@ -233,23 +237,27 @@ class Repo(private val ctx: Context) {
     }
 
     private fun fetchLyrics(t: Track): String? {
-        fun JSONObject.lyr() = listOf("syncedLyrics", "plainLyrics")
-            .firstNotNullOfOrNull { k -> if (isNull(k)) null else optString(k).ifBlank { null } }
+        fun JSONObject.str(k: String) = if (isNull(k)) null else optString(k).ifBlank { null }
+        fun JSONObject.wordSynced() = str("lyricsfile")?.let(::lyricsfileToLrc)?.takeIf { it.contains('<') }
+        fun JSONObject.lyr() = wordSynced() ?: str("syncedLyrics") ?: str("plainLyrics")
+        fun JSONObject.dur() = kotlin.math.abs(optDouble("duration", 0.0) - t.durationMs / 1000.0)
         fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
         val artist = t.albumArtist?.takeUnless { it == "Various Artists" } ?: t.artist.split(",", "&", " feat").first().trim()
         val title = cleanTitle(t.title)
         val sec = t.durationMs / 1000
 
-        get("$LRCLIB/get?artist_name=${enc(artist)}&track_name=${enc(title)}&duration=$sec")?.let { JSONObject(it).lyr() }?.let { return it }
-        // Fallbacks, loosest last. Accept the closest-length hit within 15 s, synced preferred.
+        // 1. Exact match. If it has word timing, done.
+        val exact = get("$LRCLIB/get?artist_name=${enc(artist)}&track_name=${enc(title)}&duration=$sec")?.let(::JSONObject)
+        exact?.wordSynced()?.let { return it }
+        // 2. Searches, loosest last: closest length within 15 s, preferring word timing, then line timing.
         for (q in listOf("track_name=${enc(title)}&artist_name=${enc(artist)}", "q=${enc("$artist $title")}", "track_name=${enc(title)}")) {
             val arr = get("$LRCLIB/search?$q")?.let(::JSONArray) ?: continue
-            val best = (0 until arr.length()).map { arr.getJSONObject(it) }
-                .filter { it.lyr() != null && kotlin.math.abs(it.optDouble("duration", 0.0) - sec) <= 15 }
-                .minWithOrNull(compareBy({ it.isNull("syncedLyrics") }, { kotlin.math.abs(it.optDouble("duration", 0.0) - sec) }))
-            best?.lyr()?.let { return it }
+            val hits = (0 until arr.length()).map { arr.getJSONObject(it) }.filter { it.lyr() != null && it.dur() <= 15 }
+            hits.filter { it.dur() <= 3 }.firstNotNullOfOrNull { it.wordSynced() }?.let { return it }
+            exact?.lyr()?.let { return it }
+            hits.minWithOrNull(compareBy({ it.wordSynced() == null }, { it.isNull("syncedLyrics") }, { it.dur() }))?.lyr()?.let { return it }
         }
-        return null
+        return exact?.lyr()
     }
 
     companion object {
