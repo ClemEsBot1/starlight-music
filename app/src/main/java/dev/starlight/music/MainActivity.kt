@@ -42,7 +42,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -151,28 +150,37 @@ private fun App(repo: Repo, controller: MediaController) {
     val tracks = repo.lib.tracks
     val now = tracks.firstOrNull { it.id == player.id }
 
-    AnimatedContent(
-        stack.last(),
-        transitionSpec = { (fadeIn(tween(220)) + scaleIn(tween(220), initialScale = 0.98f)) togetherWith fadeOut(tween(150)) },
-        label = "nav",
-    ) { screen ->
-        when (screen) {
-            Screen.Home -> Home(repo, player, now, onAlbum = { go(Screen.Album(it)) }, onPlayer = { go(Screen.Player) })
-            is Screen.Album -> AlbumScreen(repo, screen.key, player, now, ::back) { go(Screen.Player) }
-            Screen.Player -> now?.let { PlayerScreen(player, it, ::back) { go(Screen.Lyrics) } } ?: LaunchedEffect(Unit) { back() }
-            Screen.Lyrics -> now?.let { LyricsScreen(it, position(player.c, true), { p -> player.c.seekTo(p) }, ::back) } ?: LaunchedEffect(Unit) { back() }
+    // One shared night sky behind the menus, and the mini player docked under every menu.
+    val menu = stack.last().let { it is Screen.Home || it is Screen.Album }
+    Box(Modifier.fillMaxSize()) {
+        Starfield()
+        Column(Modifier.fillMaxSize()) {
+            AnimatedContent(
+                stack.last(), Modifier.weight(1f),
+                transitionSpec = { (fadeIn(tween(220)) + scaleIn(tween(220), initialScale = 0.98f)) togetherWith fadeOut(tween(150)) },
+                label = "nav",
+            ) { screen ->
+                when (screen) {
+                    Screen.Home -> Home(repo, onAlbum = { go(Screen.Album(it)) })
+                    is Screen.Album -> AlbumScreen(repo, screen.key, player, now, ::back)
+                    Screen.Player -> now?.let { PlayerScreen(player, it, ::back) { go(Screen.Lyrics) } } ?: LaunchedEffect(Unit) { back() }
+                    Screen.Lyrics -> now?.let { LyricsScreen(it, position(player.c, true), { p -> player.c.seekTo(p) }, ::back) } ?: LaunchedEffect(Unit) { back() }
+                }
+            }
+            if (menu) {
+                if (now != null) MiniPlayer(player, now) { go(Screen.Player) } else Spacer(Modifier.navigationBarsPadding())
+            }
         }
     }
 }
 
 // ---------- Home ----------
 @Composable
-private fun Home(repo: Repo, player: PlayerUi, now: Track?, onAlbum: (String) -> Unit, onPlayer: () -> Unit) {
+private fun Home(repo: Repo, onAlbum: (String) -> Unit) {
     var tab by rememberSaveable { mutableIntStateOf(if (repo.lib.tracks.isEmpty()) 1 else 0) }
     val ctx = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(Unit) { repo.checkUpdate() }
     Box(Modifier.fillMaxSize()) {
-        Starfield()
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
             Text(
                 "Starlight", fontSize = 34.sp, fontWeight = FontWeight.Black,
@@ -210,7 +218,6 @@ private fun Home(repo: Repo, player: PlayerUi, now: Track?, onAlbum: (String) ->
             Box(Modifier.weight(1f)) {
                 if (tab == 0) LibraryGrid(repo, onAlbum) else Organise(repo)
             }
-            if (now != null) MiniPlayer(player, now, onPlayer)
         }
     }
 }
@@ -231,15 +238,11 @@ private fun LibraryGrid(repo: Repo, onAlbum: (String) -> Unit) {
     ) {
         items(albums, key = { it.key }) { (key, list) ->
             val first = list.first()
-            val incomplete = key != UNSORTED && list.isIncomplete()
             Column(Modifier.tap { onAlbum(key) }) {
-                Cover(first.path, Modifier.fillMaxWidth().aspectRatio(1f).graphicsLayer { alpha = if (incomplete) 0.55f else 1f })
+                Cover(first.path, Modifier.fillMaxWidth().aspectRatio(1f))
                 Spacer(Modifier.height(8.dp))
-                Text(if (key == UNSORTED) "Unsorted" else first.album, color = if (incomplete) Color.White.copy(alpha = 0.45f) else Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    when { key == UNSORTED -> "${list.size} songs"; incomplete -> "Incomplete · ${list.size} of ${first.trackTotal ?: list.firstNotNullOf { it.trackTotal }}"; else -> first.albumArtist ?: first.artist },
-                    color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
+                Text(if (key == UNSORTED) "Unsorted" else first.album, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (key == UNSORTED) "${list.size} songs" else first.albumArtist ?: first.artist, color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -248,7 +251,7 @@ private fun LibraryGrid(repo: Repo, onAlbum: (String) -> Unit) {
 @Composable
 private fun MiniPlayer(player: PlayerUi, t: Track, onOpen: () -> Unit) {
     Row(
-        Modifier.navigationBarsPadding().padding(10.dp).fillMaxWidth().glass(16.dp).tap(onOpen).padding(8.dp),
+        Modifier.navigationBarsPadding().padding(10.dp, 6.dp, 10.dp, 10.dp).fillMaxWidth().glass(16.dp).tap(onOpen).padding(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Cover(t.path, Modifier.size(44.dp), 8.dp)
@@ -264,32 +267,39 @@ private fun MiniPlayer(player: PlayerUi, t: Track, onOpen: () -> Unit) {
 
 // ---------- Album ----------
 @Composable
-private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, onBack: () -> Unit, onPlayer: () -> Unit) {
+private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, onBack: () -> Unit) {
     val list = repo.lib.tracks.visible().filter { it.albumKey == key }.sortedWith(compareBy({ it.disc }, { it.trackNumber }, { it.title }))
     var confirm by remember { mutableStateOf<Track?>(null) }
     LaunchedEffect(list.isEmpty()) { if (list.isEmpty()) onBack() }
     if (list.isEmpty()) return
     val head = list.first()
+    val rows = albumRows(list, repo.lib.albums.firstOrNull { it.key == key })
     Box(Modifier.fillMaxSize()) {
-        Starfield()
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = WindowInsets.systemBars.asPaddingValues()) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding(), bottom = 12.dp)) {
             item {
                 IconButton(onBack, Modifier.padding(8.dp)) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = Color.White) }
                 Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Cover(head.path, Modifier.fillMaxWidth(0.7f).aspectRatio(1f), 18.dp)
                     Spacer(Modifier.height(16.dp))
-                    val incomplete = key != UNSORTED && list.isIncomplete()
-                    Text(if (key == UNSORTED) "Unsorted" else head.album, color = if (incomplete) Color.White.copy(alpha = 0.45f) else Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                    if (incomplete) Text("Incomplete · ${list.size} of ${list.firstNotNullOf { it.trackTotal }} tracks", color = Pink.copy(alpha = 0.8f), fontSize = 13.sp)
+                    Text(if (key == UNSORTED) "Unsorted" else head.album, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                     Text(if (key == UNSORTED) "Not categorised yet" else listOfNotNull(head.albumArtist ?: head.artist, head.year?.toString()).joinToString(" · "), color = Sub)
                     Spacer(Modifier.height(16.dp))
-                    Button({ player.play(list, 0); onPlayer() }, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Night1)) {
+                    Button({ player.play(list, 0) }, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Night1)) {
                         Icon(Icons.Rounded.PlayArrow, null); Text("Play", fontWeight = FontWeight.Bold)
                     }
                     Spacer(Modifier.height(8.dp))
                 }
             }
-            items(list, key = { it.id }) { t ->
+            items(rows, key = { if (it is Have) it.track.id else "missing${(it as Missing).number}" }) { row ->
+                if (row is Missing) {
+                    Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 20.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("${row.number}", color = Color.White.copy(alpha = 0.25f), modifier = Modifier.width(28.dp))
+                        Text(row.title, color = Color.White.copy(alpha = 0.3f), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        Text("Missing", color = Color.White.copy(alpha = 0.3f), fontSize = 12.sp)
+                    }
+                    return@items
+                }
+                val t = (row as Have).track
                 var menu by remember { mutableStateOf(false) }
                 Row(
                     Modifier.fillMaxWidth().tap { player.play(list, list.indexOf(t)) }.padding(start = 24.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
@@ -300,6 +310,7 @@ private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, 
                         Text(t.title, color = if (t.id == now?.id) Lavender else Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(t.artist + if (t.lyrics != null) "  · lyrics" else "", color = Sub, fontSize = 12.sp, maxLines = 1)
                     }
+                    Text(fmt(t.durationMs), color = Sub, fontSize = 13.sp)
                     Box {
                         IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "More", tint = Sub) }
                         DropdownMenu(menu, { menu = false }) {

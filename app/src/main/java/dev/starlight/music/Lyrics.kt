@@ -43,7 +43,12 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -109,8 +114,7 @@ fun LyricsScreen(track: Track, position: Long, onSeek: (Long) -> Unit, onClose: 
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     itemsIndexed(lines) { i, line ->
-                        val next = synced?.getOrNull(i + 1)?.timeMs ?: (line.timeMs + 4000)
-                        val progress = if (i == active) ((position - line.timeMs).toFloat() / (next - line.timeMs).coerceAtLeast(1)).coerceIn(0f, 1f) else 0f
+                        val progress = if (i == active) lineProgress(line, synced?.getOrNull(i + 1)?.timeMs, position) else 0f
                         LyricRow(line.text, i, active, synced != null, progress) { if (line.timeMs >= 0) onSeek(line.timeMs) }
                     }
                 }
@@ -128,17 +132,11 @@ private fun LyricRow(text: String, i: Int, active: Int, synced: Boolean, progres
         when { !synced -> 0.9f; isActive -> 1f; i < active -> 0.45f; else -> 0.32f }, tween(300, easing = EaseOut), label = "alpha",
     )
     val blurDp = if (Build.VERSION.SDK_INT >= 31) (distance.coerceAtMost(4) * 1.2f).dp else 0.dp
-    val style = TextStyle(fontSize = 30.sp, lineHeight = 38.sp, fontWeight = FontWeight.ExtraBold)
-    val brush = if (isActive) {
-        // Sung part bright white, unsung part dimmed, with a soft edge between them.
-        Brush.horizontalGradient(
-            0f to Color.White, (progress).coerceAtMost(0.98f) to Color.White,
-            (progress + 0.06f).coerceAtMost(1f) to Color.White.copy(alpha = 0.45f), 1f to Color.White.copy(alpha = 0.45f),
-        )
-    } else null
+    val style = TextStyle(fontSize = 30.sp, lineHeight = 38.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
+    val shown = text.ifBlank { "♪" }
     Text(
-        text.ifBlank { "♪" },
-        style = if (brush != null) style.copy(brush = brush) else style.copy(color = Color.White),
+        if (isActive) sungText(shown, progress) else AnnotatedString(shown),
+        style = style,
         modifier = Modifier
             .fillMaxWidth()
             .tap(onTap)
@@ -146,6 +144,30 @@ private fun LyricRow(text: String, i: Int, active: Int, synced: Boolean, progres
             .graphicsLayer { scaleX = scale; scaleY = scale; this.alpha = alpha; transformOrigin = TransformOrigin(0f, 0.5f) }
             .blur(blurDp),
     )
+}
+
+/**
+ * How far through [line] the singer is, 0..1. Lines run until the next timestamp, but when that gap is
+ * much longer than the words need (an instrumental break), the fill finishes at a natural pace instead.
+ */
+fun lineProgress(line: LyricLine, nextMs: Long?, pos: Long): Float {
+    val gap = (nextMs ?: (line.timeMs + 5000)) - line.timeMs
+    val natural = line.text.length * 80L + 500
+    val dur = if (gap > natural * 2) natural * 3 / 2 else gap
+    return ((pos - line.timeMs).toFloat() / dur.coerceAtLeast(1)).coerceIn(0f, 1f)
+}
+
+private val Dim = Color.White.copy(alpha = 0.42f)
+
+/** Text filled in reading order: sung characters white, the next one fading in, the rest dim. */
+fun sungText(text: String, progress: Float): AnnotatedString = buildAnnotatedString {
+    val pos = progress * text.length
+    val full = pos.toInt().coerceAtMost(text.length)
+    withStyle(SpanStyle(color = Color.White)) { append(text, 0, full) }
+    if (full < text.length) {
+        withStyle(SpanStyle(color = lerp(Dim, Color.White, pos - full))) { append(text[full]) }
+        withStyle(SpanStyle(color = Dim)) { append(text, full + 1, text.length) }
+    }
 }
 
 /** Cover art blown up, blurred and slowly rotating: the "dynamic background". */

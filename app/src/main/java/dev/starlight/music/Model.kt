@@ -15,7 +15,6 @@ data class Track(
     val album: String = "Unknown Album",
     val albumArtist: String? = null,
     val trackNumber: Int = 0,
-    val trackTotal: Int? = null,
     val disc: Int = 1,
     val year: Int? = null,
     val genre: String? = null,
@@ -31,10 +30,22 @@ data class Track(
 /** Library minus duplicate files (the first copy wins). */
 fun List<Track>.visible() = distinctBy { it.dupKey }
 
-/** An album is incomplete when Claude gave a track total and fewer distinct tracks are present. */
-fun List<Track>.isIncomplete(): Boolean {
-    val total = firstNotNullOfOrNull { it.trackTotal } ?: return false
-    return visible().size < total
+/** Official tracklist of an album, from Claude's plan. Lets the album screen show songs you don't have. */
+@Serializable
+data class AlbumInfo(val album: String, val albumArtist: String, val tracks: List<String>) {
+    val key get() = "$albumArtist\u0000$album"
+}
+
+/** One row of an album screen: a song you have, or a greyed-out missing one. */
+sealed interface AlbumRow
+data class Have(val track: Track) : AlbumRow
+data class Missing(val number: Int, val title: String) : AlbumRow
+
+fun albumRows(tracks: List<Track>, info: AlbumInfo?): List<AlbumRow> {
+    if (info == null) return tracks.map(::Have)
+    val byNum = tracks.groupBy { it.trackNumber }
+    val rows = info.tracks.flatMapIndexed { i, title -> byNum[i + 1]?.map(::Have) ?: listOf(Missing(i + 1, title)) }
+    return rows + tracks.filter { it.trackNumber !in 1..info.tracks.size }.map(::Have)
 }
 
 const val UNSORTED = "\u0000unsorted"
@@ -43,7 +54,7 @@ const val UNSORTED = "\u0000unsorted"
 data class Blocked(val id: String, val name: String, val reason: String = "Removed by you")
 
 @Serializable
-data class Library(val tracks: List<Track> = emptyList(), val blacklist: List<Blocked> = emptyList())
+data class Library(val tracks: List<Track> = emptyList(), val blacklist: List<Blocked> = emptyList(), val albums: List<AlbumInfo> = emptyList())
 
 // ---- File the app writes for Claude ----
 @Serializable
@@ -75,7 +86,6 @@ data class PlanTrack(
     val album: String? = null,
     val albumArtist: String? = null,
     val trackNumber: Int? = null,
-    val trackTotal: Int? = null,
     val disc: Int? = null,
     val year: Int? = null,
     val genre: String? = null,
@@ -84,16 +94,17 @@ data class PlanTrack(
 )
 
 @Serializable
-data class Plan(val format: String = "starlight-plan/1", val tracks: List<PlanTrack>)
+data class Plan(val format: String = "starlight-plan/1", val tracks: List<PlanTrack>, val albums: List<AlbumInfo> = emptyList())
 
 const val CLAUDE_INSTRUCTIONS = """You are organising a music library for the Starlight Android app.
 For every entry in "tracks", work out the real song from fileName, folder, the existing tags and durationSec.
 Reply with ONE downloadable JSON file named starlight-plan.json, in exactly this shape:
-{"format":"starlight-plan/1","tracks":[{"id":"<unchanged id>","title":"","artist":"","album":"","albumArtist":"","trackNumber":1,"trackTotal":12,"disc":1,"year":2020,"genre":"","notMusic":false}]}
+{"format":"starlight-plan/1","tracks":[{"id":"<unchanged id>","title":"","artist":"","album":"","albumArtist":"","trackNumber":1,"disc":1,"year":2020,"genre":"","notMusic":false}],"albums":[{"album":"","albumArtist":"","tracks":["Track 1 title","Track 2 title"]}]}
 Rules:
 - Keep every id exactly as given. Include one entry per track.
-- album = the official album the song first appeared on. Songs that are not on any album (singles, one-offs) go in album "Singles" with albumArtist "Various Artists", numbered by release date, without trackTotal.
-- trackNumber and trackTotal follow that release's official tracklist (look it up if you can); trackTotal = number of tracks on the release. The app greys out albums that are missing tracks.
+- album = the official album the song first appeared on. Songs that are not on any album (singles, one-offs) go in album "Singles" with albumArtist "Various Artists", numbered by release date. Do not list "Singles" in "albums".
+- trackNumber follows the album's official tracklist (look it up if you can).
+- "albums": one entry per album used, with album/albumArtist exactly as in tracks and the full official tracklist in order. The app shows songs the user lacks as greyed-out "Missing" rows.
 - Duplicate files of the same song: give them identical fields; the app hides the extra copies.
 - albumArtist = the album's main artist, so featured artists do not split an album.
 - notMusic = true for voice memos, call recordings, podcasts, audiobooks, sound effects and other non-music audio. The app will ignore those files.

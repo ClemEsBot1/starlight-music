@@ -294,7 +294,7 @@ class Repo(private val ctx: Context) {
                 byId[t.id] = t.copy(
                     title = p.title ?: t.title, artist = p.artist ?: t.artist, album = p.album ?: t.album,
                     albumArtist = p.albumArtist ?: t.albumArtist, trackNumber = p.trackNumber ?: t.trackNumber,
-                    trackTotal = p.trackTotal ?: t.trackTotal, disc = p.disc ?: t.disc, year = p.year ?: t.year,
+                    disc = p.disc ?: t.disc, year = p.year ?: t.year,
                     genre = p.genre ?: t.genre, lyrics = p.lyrics ?: t.lyrics, categorised = true,
                 )
                 sorted++
@@ -305,7 +305,8 @@ class Repo(private val ctx: Context) {
                 if (ignored > 0) append(" Ignored $ignored non-music.")
                 if (unknown > 0) append(" $unknown not in library.")
             }
-            return Library(byId.values.toList(), blacklist) to msg
+            val keys = plan.albums.map { it.key }.toSet()
+            return Library(byId.values.toList(), blacklist, lib.albums.filter { it.key !in keys } + plan.albums) to msg
         }
 
         private fun String?.clean() = this?.takeIf { it.isNotBlank() && it != "<unknown>" }
