@@ -3,6 +3,13 @@
 Shown inside the app (tap the version number) and used as the notes of each GitHub release.
 Add a section for the next version before pushing: `## 1.<number of the next workflow run> (date)`.
 
+## 1.18 (2026-12-22)
+- Much better word timing: your phone now isolates the voice before listening for the words.
+- Lyrics fill syllable by syllable.
+- LRCLIB's word timing is no longer used, because much of it was wrong. Lines light up whole until your phone has timed the song.
+- Lyrics made for a version with a longer or shorter intro are moved into place.
+- If you already use AI timing, all your songs are redone in the background, starting with the one you play (26 MB extra download).
+
 ## 1.17 (2026-12-22)
 - Volume slider and mute in the player.
 - A button in the player shows where the music is playing and lets you switch to headphones, speakers or other devices.

@@ -43,7 +43,7 @@ class Repo(private val ctx: Context) {
     /** Result of the last job. */
     var message by mutableStateOf<String?>(null)
 
-    private fun load() = runCatching { json.decodeFromString<Library>(file.readText()) }.getOrDefault(Library())
+    private fun load() = runCatching { json.decodeFromString<Library>(file.readText()).dropOldTiming() }.getOrDefault(Library())
 
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     private var serviceAsked = false // main thread only; at most one start request a second
@@ -178,6 +178,7 @@ class Repo(private val ctx: Context) {
     // ---------- Lyrics and word timing ----------
     private val ai = AiTimer(ctx)
     private val aiLock = Mutex()
+    val aiDownloadMb get() = ai.downloadMb
     var aiReady by mutableStateOf(ai.ready)
         private set
 
@@ -222,6 +223,14 @@ class Repo(private val ctx: Context) {
 
     fun findLyrics(songs: List<Track>) { resultsSeen = false; work.add(songs.map { it.id }, Kind.LYRICS) }
 
+    /** Once per [TIMING_VERSION]: people who already use AI timing get all their songs (re)done without asking again. */
+    fun timeAllOnce() {
+        if (!ai.chosen || lib.timingQueued >= TIMING_VERSION) return
+        update { it.copy(timingQueued = TIMING_VERSION) }
+        val todo = lib.tracks.visible().filter { it.timingVersion < TIMING_VERSION && it.lyricState in LyricState.TEXT..LyricState.SOME_WORDS }
+        if (todo.isNotEmpty()) getTiming(todo)
+    }
+
     /** Queues word timing. Songs without lyrics get a search first; the timing job waits for it. */
     fun getTiming(songs: List<Track>) {
         val sung = songs.filter { it.lyricState != LyricState.WORDLESS }
@@ -249,7 +258,7 @@ class Repo(private val ctx: Context) {
     /** Called when a song starts playing: if it needs the model, it goes to the front of the queue. */
     fun aiOnPlay(t: Track?) {
         work.dropAuto()
-        if (t == null || !aiReady || t.aiTried || t.lyrics == null || t.lyricState == LyricState.WORDS || t.lyricState == LyricState.WORDLESS) return
+        if (t == null || !ai.chosen || t.timingVersion >= TIMING_VERSION || t.lyrics == null || t.lyricState == LyricState.WORDS || t.lyricState == LyricState.WORDLESS) return
         work.add(listOf(t.id), Kind.TIMING, front = true, auto = true)
     }
 
@@ -264,7 +273,7 @@ class Repo(private val ctx: Context) {
                 when {
                     it.dupKey != t.dupKey -> it // duplicates share lyrics with the copy that was looked up
                     keep || new == it.lyrics && new != null -> it.copy(lyricsVersion = LYRICS_VERSION)
-                    new != null -> it.copy(lyrics = new, lyricsVersion = LYRICS_VERSION, aiTried = false, aiTimed = false)
+                    new != null -> it.copy(lyrics = new, lyricsVersion = LYRICS_VERSION, timingVersion = 0, aiTimed = false)
                     // Version 2 could store a different artist's song with the same title. Drop what no longer matches.
                     it.lyricsVersion == 2 -> it.copy(lyrics = null, lyricsVersion = LYRICS_VERSION)
                     else -> it.copy(lyricsVersion = LYRICS_VERSION)
@@ -288,17 +297,16 @@ class Repo(private val ctx: Context) {
         val before = t.lyrics ?: return WorkState.NOTHING to "No lyrics to time"
         if (t.lyricState == LyricState.WORDS) return WorkState.GOOD to "Already has word timing"
         if (!ai.ready) try {
-            ai.download(::open) { work.note(w.id, w.kind, "Downloading model… $it%") }
+            ai.download(::open) { work.note(w.id, w.kind, "Downloading models… $it%") }
         } catch (e: java.io.IOException) {
             val why = "Model download failed: ${e.message}"
             work.failWaiting(Kind.TIMING, why)
             return WorkState.FAILED to why
         }
         aiReady = true
-        work.note(w.id, w.kind, "Listening…")
         var problem: String? = null
         val better = try {
-            ai.time(t.path, before)
+            ai.time(t.path, before) { work.note(w.id, w.kind, it) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) { // unreadable file, out of memory...: this song fails, the queue goes on
@@ -308,7 +316,7 @@ class Repo(private val ctx: Context) {
         update { cur ->
             cur.copy(tracks = cur.tracks.map {
                 if (it.dupKey != t.dupKey || it.lyrics != before) it
-                else it.copy(lyrics = better ?: before, aiTried = true, aiTimed = it.aiTimed || better != null)
+                else it.copy(lyrics = better ?: before, timingVersion = TIMING_VERSION, aiTimed = it.aiTimed || better != null)
             })
         }
         if (better == null) return if (problem != null) WorkState.FAILED to problem else WorkState.NOTHING to "The model could not follow the vocals"
@@ -409,13 +417,15 @@ class Repo(private val ctx: Context) {
         )
     }
 
-    /** Best lyrics LRCLIB has for [t]: word-timed if possible. Null when it has none; throws on network trouble. */
+    /**
+     * Best lyrics LRCLIB has for [t], with line times if possible. Null when it has none; throws on network trouble.
+     * LRCLIB also has word times, but too many are machine-made and wrong: words are timed on the phone instead.
+     */
     private fun fetchLyrics(t: Track): String? {
         class Hit(o: JSONObject) {
             fun JSONObject.str(k: String) = if (isNull(k)) null else optString(k).ifBlank { null }
-            val words = o.str("lyricsfile")?.let(::lyricsfileToLrc)?.takeIf { '<' in it }
-            val synced = o.str("syncedLyrics")
-            val lyrics = words ?: synced ?: o.str("plainLyrics")
+            val synced = o.str("syncedLyrics")?.let(::stripWords)
+            val lyrics = synced ?: o.str("plainLyrics")
             val instrumental = o.optBoolean("instrumental")
             val by = o.optString("artistName")
             val off = kotlin.math.abs(o.optDouble("duration", 0.0) - t.durationMs / 1000.0)
@@ -424,27 +434,17 @@ class Repo(private val ctx: Context) {
         val artist = t.albumArtist?.takeUnless { it == "Various Artists" } ?: t.artist.split(",", "&", " feat").first().trim()
         val title = cleanTitle(t.title)
 
-        // 1. Exact match with word timing: done.
         val exact = get("$LRCLIB/get?artist_name=${enc(artist)}&track_name=${enc(title)}&duration=${t.durationMs / 1000}")?.let { Hit(JSONObject(it)) }
-        exact?.words?.let { return it }
+        exact?.synced?.let { return it }
         if (exact != null && exact.instrumental && exact.lyrics == null) return null
-        // 2. Searches, loosest last. Same length (3 s) and word timing: done.
-        val hits = mutableListOf<Hit>()
+        // Searches, loosest last. Line times beat plain text, then the closest length wins.
+        val hits = listOfNotNull(exact?.takeIf { it.lyrics != null }).toMutableList()
         for (q in listOf("track_name=${enc(title)}&artist_name=${enc(artist)}", "q=${enc("$artist $title")}", "track_name=${enc(title)}")) {
             val arr = JSONArray(get("$LRCLIB/search?$q") ?: continue)
-            val new = (0 until arr.length()).map { Hit(arr.getJSONObject(it)) }.filter { it.lyrics != null && sameArtist(t, artist, it.by) }
-            new.filter { it.off <= 3 }.minByOrNull { if (it.words != null) it.off else 99.0 }?.words?.let { return it }
-            hits += new
-            // The title-only search is a last resort.
-            if (q.startsWith("q=") && (exact?.lyrics != null || hits.any { it.off <= 15 })) break
+            hits += (0 until arr.length()).map { Hit(arr.getJSONObject(it)) }.filter { it.lyrics != null && it.off <= 15 && sameArtist(t, artist, it.by) }
+            if (hits.any { it.synced != null }) break
         }
-        val best = exact?.takeIf { it.lyrics != null }
-            ?: hits.filter { it.off <= 15 }.minWithOrNull(compareBy({ it.synced == null }, { it.off })) ?: return null
-        // 3. Line timing only: take word timing from another release of the same recording.
-        val lines = best.synced?.let(::parseLrc)
-            ?: return if (best.off <= 3 || best.words == null) best.lyrics else best.words
-        return hits.mapNotNull { h -> h.words?.let(::parseLrc)?.let { borrowTiming(lines, it) } }
-            .maxByOrNull { l -> l.count { it.words != null } }?.let(::toLrc) ?: best.synced
+        return hits.minWithOrNull(compareBy({ it.synced == null }, { it.off }))?.lyrics
     }
 
     companion object {
@@ -504,6 +504,7 @@ class Repo(private val ctx: Context) {
                     albumArtist = p.albumArtist ?: t.albumArtist, trackNumber = p.trackNumber ?: t.trackNumber,
                     disc = p.disc ?: t.disc, year = p.year ?: t.year,
                     genre = p.genre ?: t.genre, lyrics = p.lyrics ?: t.lyrics,
+                    timingVersion = if (p.lyrics?.contains('<') == true) TIMING_VERSION else if (p.lyrics != null) 0 else t.timingVersion,
                     lyricsVersion = if (p.lyrics != null) LYRICS_VERSION else if (t.lyrics == null && renamed) 0 else t.lyricsVersion, categorised = true,
                 )
                 sorted++

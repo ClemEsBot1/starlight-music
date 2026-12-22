@@ -149,7 +149,7 @@ private fun App(ui: UiState, repo: Repo, controller: MediaController) {
 
     val tracks = repo.lib.tracks
     val now = tracks.firstOrNull { it.id == player.id }
-    LaunchedEffect(Unit) { repo.checkUpdate(); repo.restoreWork(); repo.upgradeLyrics() }
+    LaunchedEffect(Unit) { repo.checkUpdate(); repo.restoreWork(); repo.upgradeLyrics(); repo.timeAllOnce() }
     LaunchedEffect(now?.id, now?.lyricState, repo.aiReady) { repo.aiOnPlay(now) }
 
     // One shared night sky behind the menus, and the mini player docked under every menu.

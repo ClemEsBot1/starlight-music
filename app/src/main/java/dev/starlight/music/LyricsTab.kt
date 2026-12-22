@@ -58,8 +58,8 @@ internal fun rememberTiming(repo: Repo): (List<Track>) -> Unit {
     ask?.let { songs ->
         AlertDialog(
             onDismissRequest = { ask = null },
-            title = { Text("Download the timing model?") },
-            text = { Text("A speech model listens to each song on your phone and works out when every word is sung. It is a one-time 95 MB download, and your music never leaves the phone. It understands English only.") },
+            title = { Text("Download the timing models?") },
+            text = { Text("Two models work on your phone: one isolates the voice, the other listens for when each word is sung. It is a one-time ${repo.aiDownloadMb} MB download, and your music never leaves the phone. English only.") },
             confirmButton = { TextButton({ repo.getTiming(songs); ask = null }) { Text("Download & start", color = Lavender) } },
             dismissButton = { TextButton({ ask = null }) { Text("Cancel") } },
         )

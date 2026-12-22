@@ -22,8 +22,9 @@ data class Track(
     val lyrics: String? = null,
     /** Which lookup fetched the lyrics; anything older than [LYRICS_VERSION] is fetched again once. */
     val lyricsVersion: Int = 0,
-    /** The on-phone model has had its one go at this song / produced its word timing. */
-    val aiTried: Boolean = false,
+    /** The [TIMING_VERSION] that last tried this song on the phone; 0 = not yet. */
+    val timingVersion: Int = 0,
+    /** The word timing was worked out on the phone. */
     val aiTimed: Boolean = false,
     val categorised: Boolean = false,
 ) {
@@ -78,8 +79,10 @@ fun albumRows(tracks: List<Track>, info: AlbumInfo?): List<AlbumRow> {
     return rows + tracks.filter { it.trackNumber !in 1..info.tracks.size }.map(::Have)
 }
 
-/** 3 = borrows word timing from other releases and never accepts another artist's lyrics. */
+/** 3 = never accepts another artist's lyrics. */
 const val LYRICS_VERSION = 3
+/** 2 = isolates the voice first and times syllables. Raise it to have every song timed again. */
+const val TIMING_VERSION = 2
 
 const val UNSORTED = "\u0000unsorted"
 /** The Liked Songs album. */
@@ -95,7 +98,17 @@ data class Library(val tracks: List<Track> = emptyList(), val blacklist: List<Bl
     val paused: Boolean = false,
     /** Ids of liked songs, newest first. Kept apart from [tracks] so a like outlives a file that is missing for a while. */
     val liked: List<String> = emptyList(),
+    /** The [TIMING_VERSION] for which all songs were queued by themselves, so a cancelled queue stays cancelled. */
+    val timingQueued: Int = 0,
 ) {
+    /**
+     * Word times from before [TIMING_VERSION] 2 came from LRCLIB, where many are machine-made and far off, or from
+     * listening without isolating the voice. Keep the line times only; the phone works out the rest again.
+     */
+    fun dropOldTiming() = copy(tracks = tracks.map {
+        if (it.timingVersion >= 2 || it.lyrics == null || '<' !in it.lyrics) it else it.copy(lyrics = stripWords(it.lyrics), aiTimed = false)
+    })
+
     /** Likes or unlikes [songs], together with hidden duplicate files of them. */
     fun like(songs: List<Track>, on: Boolean): Library {
         val keys = songs.map { it.dupKey }.toSet()

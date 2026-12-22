@@ -41,66 +41,6 @@ class LogicTest {
         assertEquals(listOf(Missing(1, "One"), Have(visible[0]), Missing(3, "Three")), rows)
     }
 
-    @Test fun lyricsfileBecomesWordTimedLrc() {
-        val yaml = """version: '1.0'
-metadata:
-  title: Good Morning
-lines:
-- text: Good morning
-  start_ms: 11690
-  end_ms: 13173
-  words:
-  - text: 'Good '
-    start_ms: 11690
-  - text: morning
-    start_ms: 12528
-- text: She said, "I can't
-  start_ms: 14000
-  end_ms: 15000
-  words:
-  - text: '"I '
-    start_ms: 14000
-  - text: 'can''t'
-    start_ms: 14500
-plain: |
-  Good morning
-"""
-        val lrc = lyricsfileToLrc(yaml)!!
-        assertEquals("[00:11.690]<00:11.690>Good <00:12.528>morning<00:13.173>\n[00:14.000]<00:14.000>\"I <00:14.500>can't<00:15.000>\n", lrc)
-        val lines = parseLrc(lrc)!!
-        assertEquals("Good morning", lines[0].text)
-        assertEquals(listOf(Word(11690, "Good "), Word(12528, "morning")), lines[0].words)
-        assertEquals(13173L, lines[0].endMs)
-    }
-
-    @Test fun lyricsfileIndentedStyleWithExtraKeys() {
-        val yaml = """version: '1.0'
-sections:
-  - kind: refrain
-    start_ms: 160982
-lines:
-  - text: Did you realize
-    start_ms: 987
-    end_ms: 2476
-    vocalist:
-      - v2
-    words:
-      - text: "Did "
-        start_ms: 987
-        end_ms: 1188
-      - text: "you "
-        start_ms: 1188
-      - text: realize
-        start_ms: 1500
-  - text: No words here
-    start_ms: 3000
-    end_ms: 4000
-plain: |-
-  Did you realize
-"""
-        assertEquals("[00:00.987]<00:00.987>Did <00:01.188>you <00:01.500>realize<00:02.476>\n[00:03.000]No words here\n", lyricsfileToLrc(yaml))
-    }
-
     @Test fun wordsFillAtTheirOwnPace() {
         val line = parseLrc("[00:00.000]<00:00.000>ab<00:00.200>cdef<00:01.000>")!!.single()
         fun white(pos: Long) = sungText(line, null, pos).spanStyles.filter { it.item.color == androidx.compose.ui.graphics.Color.White }.sumOf { it.end - it.start }
@@ -110,16 +50,30 @@ plain: |-
         assertEquals(plain.text.length, sungText(plain, 5000, 1000).spanStyles.single().let { it.end - it.start }) // whole line lit at once
     }
 
-    @Test fun borrowsWordTimingOnlyFromTheSameRecording() {
-        fun words(at: Long) = listOf(Word(at, "one "), Word(at + 700, "two"))
-        val mine = (0..5).map { LyricLine(10_000L + it * 4000, "One two $it") }
-        val longIntro = (0..5).map { LyricLine(25_000L + it * 4000, "one, two $it", words(25_000L + it * 4000), 26_500L + it * 4000) }
-        val out = borrowTiming(mine, longIntro)!!
-        assertEquals(listOf(14_000L, 14_700L), out[1].words!!.map { it.timeMs })
-        assertEquals(15_500L, out[1].endMs)
-        // A slower live take: the offset drifts, so nothing is borrowed.
-        assertNull(borrowTiming(mine, longIntro.mapIndexed { i, l -> l.copy(timeMs = l.timeMs + i * 900) }))
-        assertEquals(out[1].words, parseLrc(toLrc(out))!![1].words)
+    @Test fun syllableRules() {
+        fun cut(w: String) = (syllables(w) + w.length).zipWithNext { a, b -> w.substring(a, b) }.joinToString("-")
+        for (w in "stron-ger|mor-ning|lit-tle|love|liked|wan-ted|I|yeah|mo-ther|beau-ti-ful|808|through|don't".split("|")) assertEquals(w, cut(w.replace("-", "")))
+    }
+
+    @Test fun isolatorPassesAudioThroughUnchangedWhenAllOfItIsVoice() = kotlinx.coroutines.runBlocking {
+        val n = 700_000 // more than one block, not a whole number of them
+        val l = FloatArray(n) { kotlin.math.sin(it * 0.05f) * 0.5f }; val r = FloatArray(n) { kotlin.math.sin(it * 0.021f + 1) * 0.3f }
+        val out = FloatArray(n); var at = 0
+        val iso = VoiceIsolator({ it.copyOf() }) { x, k -> System.arraycopy(x, 0, out, at, k); at += k }
+        for (i in 0 until n step 1152) { val k = minOf(1152, n - i); iso.push(l.copyOfRange(i, i + k), r.copyOfRange(i, i + k), k) }
+        iso.finish()
+        assertEquals(n, at) // same length, so times stay right
+        // Not the very ends: the tones start and stop abruptly there, and only what is below 11 kHz is kept.
+        val worst = (3000 until n - 3000).maxOf { kotlin.math.abs(out[it] - (l[it] + r[it]) / 2) }
+        assertEquals(0f, worst, 0.002f)
+    }
+
+    @Test fun oldWordTimingIsDroppedOnce() {
+        val w = "[00:01.000]<00:01.000>Hi <00:01.500>you<00:02.000>"
+        val lib = Library(listOf(Track("a", "/a", "A", lyrics = w, aiTimed = true), Track("b", "/b", "B", lyrics = w, aiTimed = true, timingVersion = TIMING_VERSION))).dropOldTiming()
+        assertEquals("[00:01.000]Hi you", lib.tracks[0].lyrics)
+        assertEquals(LyricState.LINES, lib.tracks[0].lyricState)
+        assertEquals(w, lib.tracks[1].lyrics)
     }
 
     @Test fun alignsWordsToModelOutput() {

@@ -34,15 +34,22 @@ The **Lyrics** tab shows which songs have lyrics and what kind of timing they ha
 
 ## Word timing
 
-Each word lights up as it is sung when Starlight knows the timing of every word. It tries these sources in order:
+[LRCLIB](https://lrclib.net) supplies the words and the time each line starts. Your phone works out when every syllable is sung (optional, one 121 MB download):
 
-1. **LRCLIB** word timing for your version of the song.
-2. **Another release.** If only a version with a different length has word timing, Starlight moves that timing onto yours. It does this only when the lines show it is the same recording.
-3. **AI on your phone** (optional, 95 MB download). A speech model listens to the song and finds each known word. Your music never leaves the phone. The lyrics screen shows **AI-timed** for these songs.
+1. **Isolate the voice**, so drums and instruments don't get in the way.
+2. **Correct the lines** if the lyrics were timed on a release with a longer or shorter intro.
+3. **Find each known word** in the voice with a speech model.
 
-When the model is not confident about a line, the whole line lights up instead. On 12 songs from [JamendoLyrics](https://github.com/f90/jamendolyrics) that were not used for tuning, it accepted 33% of lines. In those lines, 88% of words were within 0.3 seconds of the hand-made timing. Clear rap and sparse mixes do best; dense rock does worst.
+Your music never leaves the phone. Songs timed this way are marked **(AI)**. When the models are not confident about a line, the whole line lights up instead. When too few lines of a song match, none of them get word timing.
 
-The model is [wav2vec2-base-960h](https://huggingface.co/facebook/wav2vec2-base-960h) by Facebook AI (Apache-2.0), run with [ONNX Runtime](https://onnxruntime.ai) (MIT). It understands English only.
+On 45-second clips of the 20 English songs in [JamendoLyrics](https://github.com/f90/jamendolyrics), the models were confident about 84% of lines. In those lines, 86% of words were within 0.2 seconds of the hand-made timing. The confidence cut-off was chosen on 8 of these songs.
+
+LRCLIB also offers word times, but Starlight ignores them: many are machine-made and far off.
+
+Models, run with [ONNX Runtime](https://onnxruntime.ai) (MIT):
+
+- [Spleeter](https://github.com/deezer/spleeter) by Deezer (MIT), 2 stems, vocals network only, in the ONNX build from [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). R. Hennequin, A. Khlif, F. Voituret and M. Moussallam, *Spleeter: a fast and efficient music source separation tool with pre-trained models*, JOSS, 2020.
+- [wav2vec2-base-960h](https://huggingface.co/facebook/wav2vec2-base-960h) by Facebook AI (Apache-2.0). It understands English only.
 
 ## Install
 
