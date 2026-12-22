@@ -23,22 +23,16 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,7 +67,7 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Lavender, secondary = Pink, surface = Night2, background = Night1)) {
-                controller?.let { App(repo, it) } ?: Starfield()
+                controller?.let { App((application as App).ui, repo, it) } ?: Starfield()
             }
         }
     }
@@ -106,13 +100,25 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private sealed interface Screen {
+internal sealed interface Screen {
     data object Home : Screen
     data class Album(val key: String) : Screen
     data object Player : Screen
     data object Lyrics : Screen
     data object Queue : Screen
     data object Changelog : Screen
+}
+
+/** Where the user is. Lives as long as the app, so switching apps or rotating changes nothing. */
+@Stable
+internal class UiState(emptyLibrary: Boolean) {
+    var stack by mutableStateOf(listOf<Screen>(Screen.Home))
+    var tab by mutableStateOf(if (emptyLibrary) Tab.Organise else Tab.Library)
+    var filter by mutableStateOf(LyricFilter.ALL)
+    var query by mutableStateOf(LibraryQuery())
+    val selection = Selection()
+    fun go(s: Screen) { stack = stack + s }
+    fun back() { if (stack.size > 1) stack = stack.dropLast(1) }
 }
 
 @Composable
@@ -123,15 +129,23 @@ private fun position(c: Player, fast: Boolean): Long {
 }
 
 @Composable
-private fun App(repo: Repo, controller: MediaController) {
+private fun App(ui: UiState, repo: Repo, controller: MediaController) {
     val player = remember(controller) { PlayerUi(controller) }
-    var stack by remember { mutableStateOf(listOf<Screen>(Screen.Home)) }
-    var tab by rememberSaveable { mutableStateOf(if (repo.lib.tracks.isEmpty()) Tab.Organise else Tab.Library) }
-    var filter by rememberSaveable { mutableStateOf(LyricFilter.ALL) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val playback = remember(player) {
+        Playback(player::play) { songs, next ->
+            player.enqueue(songs, next)
+            val what = if (songs.size == 1) songs[0].title else "${songs.size} songs"
+            android.widget.Toast.makeText(ctx, if (next) "Playing next: $what" else "Added to queue: $what", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+    val sel = ui.selection
+    val stack = ui.stack
+    fun go(s: Screen) = ui.go(s)
+    fun back() = ui.back()
     val sky = remember { Sky() }
-    fun go(s: Screen) { stack = stack + s }
-    fun back() { stack = stack.dropLast(1) }
     BackHandler(stack.size > 1) { back() }
+    BackHandler(sel.active) { sel.clear() }
 
     val tracks = repo.lib.tracks
     val now = tracks.firstOrNull { it.id == player.id }
@@ -149,14 +163,15 @@ private fun App(repo: Repo, controller: MediaController) {
                 label = "nav",
             ) { screen ->
                 when (screen) {
-                    Screen.Home -> Home(repo, tab, { tab = it }, filter, { filter = it }, { go(Screen.Changelog) }) { go(Screen.Album(it)) }
+                    Screen.Home -> Home(ui, repo, playback, now)
                     Screen.Changelog -> ChangelogScreen(repo, ::back)
-                    is Screen.Album -> AlbumScreen(repo, screen.key, player, now, ::back)
+                    is Screen.Album -> AlbumScreen(repo, screen.key, now, playback, sel, ::back)
                     Screen.Player -> now?.let { PlayerScreen(player, it, ::back, { go(Screen.Queue) }) { go(Screen.Lyrics) } } ?: LaunchedEffect(Unit) { back() }
                     Screen.Queue -> now?.let { QueueScreen(player, tracks, it, ::back) } ?: LaunchedEffect(Unit) { back() }
                     Screen.Lyrics -> now?.let { LyricsScreen(repo, it, position(player.c, true), { p -> player.c.seekTo(p) }, ::back) } ?: LaunchedEffect(Unit) { back() }
                 }
             }
+            if (sel.active && (stack.last() is Screen.Home || stack.last() is Screen.Album)) SelectionBar(repo, sel, playback)
             if (menu) {
                 if (now != null) MiniPlayer(player, now, { if (stack.last() != Screen.Queue) go(Screen.Queue) }) {
                     // From the queue, go back to the player it was opened from instead of stacking another one.
@@ -171,7 +186,9 @@ private fun App(repo: Repo, controller: MediaController) {
 internal enum class Tab { Library, Lyrics, Organise }
 
 @Composable
-internal fun Home(repo: Repo, tab: Tab, onTab: (Tab) -> Unit, filter: LyricFilter, onFilter: (LyricFilter) -> Unit, onChangelog: () -> Unit, onAlbum: (String) -> Unit) {
+internal fun Home(ui: UiState, repo: Repo, playback: Playback, now: Track?) {
+    val tab = ui.tab
+    val onChangelog = { ui.go(Screen.Changelog) }
     val ctx = androidx.compose.ui.platform.LocalContext.current
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -192,7 +209,7 @@ internal fun Home(repo: Repo, tab: Tab, onTab: (Tab) -> Unit, filter: LyricFilte
                         i.name, color = if (sel) Night1 else Color.White, fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clip(CircleShape)
                             .background(if (sel) Lavender else Color.White.copy(alpha = 0.08f))
-                            .tap { onTab(i) }.padding(horizontal = 18.dp, vertical = 8.dp),
+                            .tap { ui.tab = i }.padding(horizontal = 18.dp, vertical = 8.dp),
                     )
                 }
             }
@@ -212,7 +229,7 @@ internal fun Home(repo: Repo, tab: Tab, onTab: (Tab) -> Unit, filter: LyricFilte
             if (tab != Tab.Lyrics) repo.workSummary?.let {
                 Row(
                     Modifier.padding(16.dp, 0.dp, 16.dp, 12.dp).fillMaxWidth().glass(16.dp)
-                        .tap { onFilter(LyricFilter.RESULTS); onTab(Tab.Lyrics) }.padding(12.dp),
+                        .tap { ui.filter = LyricFilter.RESULTS; ui.tab = Tab.Lyrics }.padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val active = repo.work.items.any { w -> w.active }
@@ -233,36 +250,10 @@ internal fun Home(repo: Repo, tab: Tab, onTab: (Tab) -> Unit, filter: LyricFilte
             }
             Box(Modifier.weight(1f)) {
                 when (tab) {
-                    Tab.Library -> LibraryGrid(repo, onAlbum)
-                    Tab.Lyrics -> LyricsTab(repo, filter, onFilter)
+                    Tab.Library -> LibraryTab(repo, ui.query, { ui.query = it }, ui.selection, playback, now) { ui.go(Screen.Album(it)) }
+                    Tab.Lyrics -> LyricsTab(repo, ui.filter, { ui.filter = it }, ui.selection)
                     Tab.Organise -> Organise(repo)
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LibraryGrid(repo: Repo, onAlbum: (String) -> Unit) {
-    val albums = remember(repo.lib.tracks) {
-        repo.lib.tracks.visible().groupBy { it.albumKey }.entries
-            .sortedWith(compareBy({ it.key == UNSORTED }, { it.key.lowercase() }))
-    }
-    if (albums.isEmpty()) {
-        Box(Modifier.fillMaxSize(), Alignment.Center) { Text("No music yet. Open Organise and scan.", color = Sub) }
-        return
-    }
-    LazyVerticalGrid(
-        GridCells.Adaptive(160.dp), contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 24.dp),
-        horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
-        items(albums, key = { it.key }) { (key, list) ->
-            val first = list.first()
-            Column(Modifier.tap { onAlbum(key) }) {
-                Cover(first.path, Modifier.fillMaxWidth().aspectRatio(1f))
-                Spacer(Modifier.height(8.dp))
-                Text(if (key == UNSORTED) "Unsorted" else first.album, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(if (key == UNSORTED) "${list.size} songs" else first.albumArtist ?: first.artist, color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -293,23 +284,13 @@ private fun MiniPlayer(player: PlayerUi, t: Track, onQueue: () -> Unit, onOpen: 
 
 // ---------- Album ----------
 @Composable
-private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, onBack: () -> Unit) =
-    AlbumScreen(repo, key, now, { list, i -> player.play(list, i) }, player::enqueue, onBack)
-
-@Composable
-internal fun AlbumScreen(repo: Repo, key: String, now: Track?, play: (List<Track>, Int) -> Unit, enqueue: (List<Track>, Boolean) -> Unit, onBack: () -> Unit) {
+internal fun AlbumScreen(repo: Repo, key: String, now: Track?, playback: Playback, sel: Selection, onBack: () -> Unit) {
     val list = repo.lib.tracks.visible().filter { it.albumKey == key }.sortedWith(compareBy({ it.disc }, { it.trackNumber }, { it.title }))
-    var confirm by remember { mutableStateOf<Track?>(null) }
+    LaunchedEffect(list) { sel.pool = list }
     LaunchedEffect(list.isEmpty()) { if (list.isEmpty()) onBack() }
     if (list.isEmpty()) return
     val head = list.first()
     val timing = rememberTiming(repo)
-    val ctx = androidx.compose.ui.platform.LocalContext.current
-    fun queue(songs: List<Track>, next: Boolean) {
-        enqueue(songs, next)
-        val what = if (songs.size == 1) songs[0].title else "${songs.size} songs"
-        android.widget.Toast.makeText(ctx, if (next) "Playing next: $what" else "Added to queue: $what", android.widget.Toast.LENGTH_SHORT).show()
-    }
     val work = repo.work.items.groupBy { it.id }
     val rows = albumRows(list, repo.lib.albums.firstOrNull { it.key == key })
     Box(Modifier.fillMaxSize()) {
@@ -322,12 +303,12 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, play: (List<Track
                     Text(if (key == UNSORTED) "Unsorted" else head.album, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                     Text(if (key == UNSORTED) "Not categorised yet" else listOfNotNull(head.albumArtist ?: head.artist, head.year?.toString()).joinToString(" · "), color = Sub)
                     Spacer(Modifier.height(16.dp))
-                    Button({ play(list, 0) }, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Night1)) {
+                    Button({ playback.play(list, 0) }, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Night1)) {
                         Icon(Icons.Rounded.PlayArrow, null); Text("Play", fontWeight = FontWeight.Bold)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SmallButton("Play next") { queue(list, true) }
-                        SmallButton("Add to queue") { queue(list, false) }
+                        SmallButton("Play next") { playback.enqueue(list, true) }
+                        SmallButton("Add to queue") { playback.enqueue(list, false) }
                     }
                     // Whole-album versions of the buttons each song has: only the songs that need it are queued.
                     fun waiting(t: Track, k: Kind) = work[t.id].orEmpty().any { it.active && it.kind == k }
@@ -352,12 +333,13 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, play: (List<Track
                     return@items
                 }
                 val t = (row as Have).track
-                var menu by remember { mutableStateOf(false) }
                 Row(
-                    Modifier.fillMaxWidth().tap { play(list, list.indexOf(t)) }.padding(start = 24.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    Modifier.fillMaxWidth().background(if (t in sel) Lavender.copy(alpha = 0.18f) else Color.Transparent)
+                        .selectable(sel, listOf(t)) { playback.play(list, list.indexOf(t)) }.padding(start = 24.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(if (t.trackNumber > 0) "${t.trackNumber}" else "•", color = Sub, modifier = Modifier.width(28.dp))
+                    if (t in sel) Icon(Icons.Rounded.CheckCircle, null, tint = Lavender, modifier = Modifier.padding(end = 8.dp).size(20.dp))
+                    else Text(if (t.trackNumber > 0) "${t.trackNumber}" else "•", color = Sub, modifier = Modifier.width(28.dp))
                     Column(Modifier.weight(1f)) {
                         Text(t.title, color = if (t.id == now?.id) Lavender else Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(t.artist, color = Sub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -371,28 +353,10 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, play: (List<Track
                         else -> IconButton({ timing(listOf(t)) }) { Icon(Icons.Rounded.GraphicEq, "Get word timing for ${t.title}", tint = Lavender) }
                     }
                     Text(fmt(t.durationMs), color = Sub, fontSize = 13.sp)
-                    Box {
-                        IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "More", tint = Sub) }
-                        DropdownMenu(menu, { menu = false }) {
-                            DropdownMenuItem({ Text("Play next") }, { menu = false; queue(listOf(t), true) }, leadingIcon = { Icon(Icons.Rounded.SkipNext, null) })
-                            DropdownMenuItem({ Text("Add to queue") }, { menu = false; queue(listOf(t), false) }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, null) })
-                            DropdownMenuItem({ Text(if (t.lyrics == null) "Find lyrics" else "Search lyrics again") }, { menu = false; repo.findLyrics(listOf(t)) }, enabled = !t.isInterlude, leadingIcon = { Icon(Icons.Rounded.Search, null) })
-                            DropdownMenuItem({ Text("Get word timing") }, { menu = false; timing(listOf(t)) }, enabled = t.lyricState != LyricState.WORDS && t.lyricState != LyricState.WORDLESS, leadingIcon = { Icon(Icons.Rounded.GraphicEq, null) })
-                            DropdownMenuItem({ Text("Remove & blacklist") }, { menu = false; confirm = t }, leadingIcon = { Icon(Icons.Rounded.Block, null) })
-                        }
-                    }
+                    SongMenu(repo, t, playback, timing, sel)
                 }
             }
         }
-    }
-    confirm?.let { t ->
-        AlertDialog(
-            onDismissRequest = { confirm = null },
-            title = { Text("Remove “${t.title}”?") },
-            text = { Text("It disappears from Starlight and stays out on every future scan or re-categorisation. The file itself is not deleted. You can undo this under Organise → Blacklist.") },
-            confirmButton = { TextButton({ repo.blacklist(t); confirm = null }) { Text("Remove & blacklist", color = Pink) } },
-            dismissButton = { TextButton({ confirm = null }) { Text("Cancel") } },
-        )
     }
 }
 

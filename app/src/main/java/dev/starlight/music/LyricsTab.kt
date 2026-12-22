@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Search
@@ -97,7 +98,7 @@ private fun SongActions(repo: Repo, t: Track, work: List<Work>, timing: (List<Tr
 enum class LyricFilter(val label: String) { ALL("All"), RESULTS("Queue & results"), NONE("Lyrics missing"), UNTIMED("No word timing"), WORDS("Word timing"), WORDLESS("Song has no lyrics") }
 
 @Composable
-internal fun LyricsTab(repo: Repo, filter: LyricFilter, onFilter: (LyricFilter) -> Unit) {
+internal fun LyricsTab(repo: Repo, filter: LyricFilter, onFilter: (LyricFilter) -> Unit, sel: Selection) {
     val songs = remember(repo.lib.tracks) { repo.lib.tracks.visible().sortedWith(compareBy({ it.albumKey == UNSORTED }, { it.albumKey.lowercase() }, { it.disc }, { it.trackNumber })) }
     val items = repo.work.items
     val byId = remember(items) { items.groupBy { it.id } }
@@ -144,10 +145,11 @@ internal fun LyricsTab(repo: Repo, filter: LyricFilter, onFilter: (LyricFilter) 
         }
         val shown = when (filter) { LyricFilter.NONE -> none; LyricFilter.UNTIMED -> untimed; LyricFilter.WORDS -> words; LyricFilter.WORDLESS -> wordless; else -> songs }
         if (shown.isEmpty()) return@Column Empty(if (songs.isEmpty()) "No music yet. Open Organise and scan." else "No songs here.")
+        LaunchedEffect(shown) { sel.pool = shown }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
             items(shown, key = { it.id }) { t ->
                 val work = byId[t.id].orEmpty()
-                SongRow(t, status = { LyricStatus(t, work) }) { SongActions(repo, t, work, timing) }
+                SongRow(t, Modifier.selectable(sel, listOf(t)) {}, picked = t in sel, status = { LyricStatus(t, work) }) { SongActions(repo, t, work, timing) }
             }
         }
     }
@@ -157,9 +159,12 @@ internal fun LyricsTab(repo: Repo, filter: LyricFilter, onFilter: (LyricFilter) 
 private fun Empty(text: String) = Box(Modifier.fillMaxSize().padding(32.dp), Alignment.Center) { Text(text, color = Sub) }
 
 @Composable
-internal fun SongRow(t: Track, modifier: Modifier = Modifier, titleColour: Color = Color.White, status: (@Composable () -> Unit)? = null, trailing: @Composable () -> Unit) {
-    Row(modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Cover(t.path, Modifier.size(44.dp), 8.dp)
+internal fun SongRow(t: Track, modifier: Modifier = Modifier, titleColour: Color = Color.White, picked: Boolean = false, status: (@Composable () -> Unit)? = null, trailing: @Composable () -> Unit) {
+    Row(modifier.fillMaxWidth().background(if (picked) Lavender.copy(alpha = 0.18f) else Color.Transparent).padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(contentAlignment = Alignment.Center) {
+            Cover(t.path, Modifier.size(44.dp), 8.dp)
+            if (picked) Icon(Icons.Rounded.CheckCircle, null, tint = Lavender, modifier = Modifier.clip(CircleShape).background(Night1).size(26.dp))
+        }
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(t.title, color = titleColour, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(if (t.categorised) "${t.artist} · ${t.album}" else t.artist, color = Sub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

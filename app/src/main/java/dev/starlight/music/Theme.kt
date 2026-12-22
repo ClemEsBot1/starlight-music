@@ -12,7 +12,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
@@ -150,12 +150,14 @@ fun Modifier.glass(radius: Dp = 20.dp) = clip(RoundedCornerShape(radius))
     .background(Color.White.copy(alpha = 0.06f))
     .border(1.dp, Color.White.copy(alpha = 0.09f), RoundedCornerShape(radius))
 
-/** Clickable with a subtle press-scale (0.97) so taps feel acknowledged. */
-fun Modifier.tap(onClick: () -> Unit) = composed {
+fun Modifier.tap(onClick: () -> Unit) = tap(null, onClick)
+
+/** Clickable with a subtle press-scale (0.97) so taps feel acknowledged; optionally also press-and-hold. */
+fun Modifier.tap(onLong: (() -> Unit)?, onClick: () -> Unit) = composed {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val s by animateFloatAsState(if (pressed) 0.97f else 1f, tween(140, easing = EaseOut), label = "press")
-    graphicsLayer { scaleX = s; scaleY = s }.clickable(src, null, onClick = onClick)
+    graphicsLayer { scaleX = s; scaleY = s }.combinedClickable(src, null, onLongClick = onLong, onClick = onClick)
 }
 
 // ---------- Album art ----------

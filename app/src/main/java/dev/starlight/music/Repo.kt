@@ -27,6 +27,7 @@ import java.security.MessageDigest
 
 class App : Application() {
     val repo by lazy { Repo(this) }
+    internal val ui by lazy { UiState(repo.lib.tracks.isEmpty()) }
 }
 
 class Repo(private val ctx: Context) {
@@ -315,9 +316,12 @@ class Repo(private val ctx: Context) {
     }
 
     // ---------- Blacklist ----------
-    fun blacklist(t: Track) = save(
-        Library(lib.tracks.filter { it.id != t.id }, lib.blacklist + Blocked(t.id, "${t.title} · ${t.artist}")),
-    )
+    /** Removes [songs], along with any hidden duplicate files of them (which would otherwise take their place). */
+    fun blacklist(songs: List<Track>) = update { cur ->
+        val keys = songs.map { it.dupKey }.toSet()
+        val (gone, kept) = cur.tracks.partition { it.dupKey in keys }
+        cur.copy(tracks = kept, blacklist = cur.blacklist + gone.map { Blocked(it.id, "${it.title} · ${it.artist}") })
+    }
 
     fun unblock(b: Blocked) = save(lib.copy(blacklist = lib.blacklist.filter { it.id != b.id }))
 
@@ -351,7 +355,7 @@ class Repo(private val ctx: Context) {
     val installedVersion: String by lazy { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "" }
     private val installedCode get() = ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode
 
-    /** Release tags are v0.1.<run_number> and versionCode = run_number, so the tag's last number is comparable. */
+    /** Release tags are v1.<run_number> (v0.1.<run_number> before 1.15) and versionCode = run_number, so the tag's last number is comparable. */
     fun checkUpdate() = scope.launch {
         val o = runCatching { get(RELEASES) }.getOrNull()?.let(::JSONObject) ?: return@launch
         val tag = o.optString("tag_name")

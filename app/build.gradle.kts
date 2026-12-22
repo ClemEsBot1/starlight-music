@@ -16,7 +16,7 @@ android {
         versionCode = (System.getenv("VERSION_CODE") ?: "1").toInt()
         // The AI timing runtime is 15 MB+ per CPU type; Android 11+ phones are practically all arm64.
         ndk { abiFilters += "arm64-v8a" }
-        versionName = System.getenv("VERSION_NAME") ?: "0.1.0"
+        versionName = System.getenv("VERSION_NAME") ?: "1.0"
     }
 
     val ks = System.getenv("KEYSTORE_FILE")?.let { file(it) }?.takeIf { it.exists() }

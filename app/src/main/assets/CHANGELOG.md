@@ -1,9 +1,17 @@
 # Changelog
 
 Shown inside the app (tap the version number) and used as the notes of each GitHub release.
-Add a section for the next version before pushing: `## 0.1.<number of the next workflow run> (date)`.
+Add a section for the next version before pushing: `## 1.<number of the next workflow run> (date)`.
 
-## 0.1.14 (2026-12-22)
+## 1.15 (2026-12-22)
+- Library: switch between albums and a list of all songs.
+- Library: search songs, artists and albums, or only one of them.
+- Library: filter by year, artist, genre and lyrics, and sort by album, song, artist, year or length.
+- Press and hold songs or albums to select several, then play, queue, find lyrics, get timing or remove them together.
+- Switching to another app and back keeps your place.
+- Fixed: removing a song could bring back a duplicate file of it.
+
+## 1.14 (2026-12-22)
 - Play queue: Play next and Add to queue on every song and album. Queued songs play before the album carries on.
 - Queue screen: drag to reorder, remove songs, or tap one to jump to it. Open it from the mini player or the player.
 - Lyric searches and word timing keep going in the background, with a progress notification.
@@ -12,58 +20,58 @@ Add a section for the next version before pushing: `## 0.1.<number of the next w
 - Interludes, and songs a search finds nothing for, show a music note and "Song has no lyrics".
 - Changelog: tap the version number next to the Starlight title.
 
-## 0.1.13 (2026-12-22)
+## 1.13 (2026-12-22)
 - New Lyrics tab showing which songs have lyrics and what kind of timing.
 - Find lyrics and Get timing buttons for every song and album, with a queue and a list of results.
 - Tap the "Finding lyrics" bar to see how each song turned out.
 - The stars move as you scroll, with a light blur when you scroll fast (Android 12 and newer).
 - The glow in the background no longer has a hard edge.
 
-## 0.1.12 (2026-12-22)
+## 1.12 (2026-12-22)
 - Word timing can be borrowed from another release of the same recording.
 - Optional AI word timing that runs on your phone, for songs nobody has timed (95 MB download, English only).
 - Fixed: a song could get another artist's lyrics if the titles matched.
 - The app now needs a 64-bit ARM phone and is a bigger download (17 MB).
 
-## 0.1.11 (2026-12-21)
+## 1.11 (2026-12-21)
 - Lyrics fill word by word at the speed they are sung, where word timing exists.
 - Lines without word timing light up whole instead of at a guessed speed.
 - The mini player shows how far through the song you are.
 
-## 0.1.10 (2026-12-21)
+## 1.10 (2026-12-21)
 - The song, queue and position are remembered when you close the app.
 - The playing song shows in the notification and the island at the top of the screen, with its cover.
 
-## 0.1.9 (2026-12-21)
+## 1.9 (2026-12-21)
 - The mini player stays at the bottom of every menu.
 - Songs show their length.
 - Albums list the songs you are missing, greyed out.
 - Lyrics fill in reading order instead of every row at once.
 
-## 0.1.8 (2026-12-21)
+## 1.8 (2026-12-21)
 - Many more lyrics found: better matching, longer waits and retries.
 - Songs that are not on an album go into a Singles album.
 
-## 0.1.7 (2026-12-21)
+## 1.7 (2026-12-21)
 - Your music files are never moved any more.
 - Share Claude's plan straight into Starlight.
 - Duplicate files are hidden.
 - Fixed: opening a plan could appear to do nothing.
 
-## 0.1.6 (2026-12-21)
+## 1.6 (2026-12-21)
 - Update Starlight from inside the app.
 
-## 0.1.5 (2026-12-21)
+## 1.5 (2026-12-21)
 - Share the library file straight to the Claude app.
 
-## 0.1.4 (2026-12-21)
+## 1.4 (2026-12-21)
 - First version signed with a permanent key, so updates install over it.
 
-## 0.1.3 (2026-12-21)
+## 1.3 (2026-12-21)
 - No changes in the app.
 
-## 0.1.2 (2026-12-21)
+## 1.2 (2026-12-21)
 - Saving the library file checks that it was really written.
 
-## 0.1.1 (2026-12-21)
+## 1.1 (2026-12-21)
 - First version: scan your music, let Claude sort it into albums, synced lyrics, night sky design, background playback and a blacklist.

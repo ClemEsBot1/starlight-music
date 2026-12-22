@@ -145,8 +145,37 @@ plain: |-
 
     @Test fun changelogCoversEveryVersion() {
         val all = parseChangelog(java.io.File("src/main/assets/CHANGELOG.md").readText())
-        assertEquals((all.size downTo 1).map { "0.1.$it" }, all.map { it.version }) // newest first, no gaps
+        assertEquals((all.size downTo 1).map { "1.$it" }, all.map { it.version }) // newest first, no gaps
         assertEquals(emptyList<Release>(), all.filter { it.notes.isEmpty() || !it.date.matches(Regex("\\d{4}-\\d\\d-\\d\\d")) })
+    }
+
+    @Test fun libraryQuery() {
+        fun t(id: String, title: String, artist: String, album: String, year: Int?, sec: Int, main: String = artist, genre: String = "Hip-Hop", lyrics: String? = null) =
+            Track(id, "/$id", title, artist, album, main, 1, year = year, genre = genre, durationMs = sec * 1000L, categorised = true, lyrics = lyrics)
+        val all = listOf(
+            t("a", "Otis", "Kanye West & JAY-Z", "Watch the Throne", 2011, 195, "JAY-Z & Kanye West", lyrics = "[00:01.000]<00:01.000>word <00:01.500>timed"),
+            t("b", "Graduation Day", "Kanye West", "The College Dropout", 2004, 81),
+            t("c", "Stronger", "Kanye West", "Graduation", 2007, 311, lyrics = "plain text"),
+            t("d", "Life of the Party", "Kanye West & André 3000", "Donda", 2021, 391, "Kanye West"),
+            t("e", "BURN", "¥$", "VULTURES 1", 2024, 111),
+            t("f", "Himno", "Coro", "Singles", null, 135, genre = "Anthem"),
+        )
+        fun ids(q: LibraryQuery) = q.apply(all).map { it.id }.joinToString("")
+        assertEquals("a", ids(LibraryQuery(text = "jayz")))
+        assertEquals("d", ids(LibraryQuery(text = "party andre")))        // words may be in different fields
+        assertEquals("e", ids(LibraryQuery(text = "¥$")))
+        assertEquals(setOf('b', 'c'), ids(LibraryQuery(text = "graduation")).toSet())
+        assertEquals("b", ids(LibraryQuery(text = "graduation", searchIn = SearchIn.TITLE)))
+        assertEquals("c", ids(LibraryQuery(text = "graduation", searchIn = SearchIn.ALBUM)))
+        assertEquals("", ids(LibraryQuery(text = "graduation", searchIn = SearchIn.ARTIST)))
+        assertEquals("ca", ids(LibraryQuery(years = 2005..2011, sort = SortBy.YEAR)))
+        assertEquals("bcadef", ids(LibraryQuery(sort = SortBy.YEAR)))      // no year goes last
+        assertEquals("dcafeb", ids(LibraryQuery(sort = SortBy.LENGTH, reversed = true)))
+        assertEquals("f", ids(LibraryQuery(genres = setOf("Anthem"))))
+        assertEquals("a", ids(LibraryQuery(lyrics = LyricChoice.TIMED)))
+        assertEquals(setOf('a', 'c'), ids(LibraryQuery(lyrics = LyricChoice.WITH)).toSet())
+        assertEquals("a", ids(LibraryQuery(artists = setOf("JAY-Z & Kanye West"))))
+        assertEquals(2, LibraryQuery(text = "x", years = 2000..2001, genres = setOf("y")).filters)
     }
 
     @Test fun lyricStates() {
