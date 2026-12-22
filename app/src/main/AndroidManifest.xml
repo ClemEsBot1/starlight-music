@@ -12,6 +12,9 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- To check that the system output picker exists (Android 12 and 13) -->
+    <queries><package android:name="com.android.systemui" /></queries>
+
     <application
         android:name=".App"
         android:label="Starlight"

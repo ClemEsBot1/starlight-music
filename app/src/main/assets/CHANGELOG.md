@@ -3,6 +3,11 @@
 Shown inside the app (tap the version number) and used as the notes of each GitHub release.
 Add a section for the next version before pushing: `## 1.<number of the next workflow run> (date)`.
 
+## 1.17 (2026-12-22)
+- Volume slider and mute in the player.
+- A button in the player shows where the music is playing and lets you switch to headphones, speakers or other devices.
+- The queue only lists songs you added. The album you are playing still carries on afterwards.
+
 ## 1.16 (2026-12-22)
 - Like songs with the heart in the player and mini player, in a song's menu, or for several selected songs at once.
 - Liked songs appear in a Liked Songs album at the top of the library, newest first.

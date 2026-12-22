@@ -43,7 +43,7 @@ internal val MediaItem.isQueued get() = mediaMetadata.extras?.getBoolean(QUEUED)
 internal fun queuedExtras() = Bundle().apply { putBoolean(QUEUED, true) }
 
 /** One song in the player. [key] stays the same while the song is only moved, even if it is in the list twice. */
-internal data class Entry(val index: Int, val id: String, val queued: Boolean, val key: String)
+internal data class Entry(val index: Int, val id: String, val key: String)
 
 /** The player's state for the UI, and everything that changes what plays. */
 @Stable
@@ -52,8 +52,12 @@ internal class PlayerUi(val c: Player) {
         private set
     var playing by mutableStateOf(c.isPlaying)
         private set
-    /** Songs after the current one, in playing order. */
+    /** Songs the user queued that are still to come. The rest of the album follows them but isn't listed. */
     var upcoming by mutableStateOf(readUpcoming())
+        private set
+    var volume by mutableIntStateOf(c.deviceVolume)
+        private set
+    var maxVolume by mutableIntStateOf(c.deviceInfo.maxVolume)
         private set
 
     init {
@@ -61,6 +65,8 @@ internal class PlayerUi(val c: Player) {
             override fun onEvents(p: Player, e: Player.Events) {
                 id = p.currentMediaItem?.mediaId
                 playing = p.isPlaying
+                volume = p.deviceVolume
+                maxVolume = p.deviceInfo.maxVolume
                 if (e.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_POSITION_DISCONTINUITY)) upcoming = readUpcoming()
             }
         })
@@ -68,10 +74,9 @@ internal class PlayerUi(val c: Player) {
 
     private fun readUpcoming(): List<Entry> {
         val seen = HashMap<String, Int>()
-        return (c.currentMediaItemIndex + 1 until c.mediaItemCount).map { i ->
-            val m = c.getMediaItemAt(i)
-            val n = seen.merge(m.mediaId, 1, Int::plus)
-            Entry(i, m.mediaId, m.isQueued, "${m.mediaId}#$n")
+        return (c.currentMediaItemIndex + 1 until c.mediaItemCount).filter { c.getMediaItemAt(it).isQueued }.map { i ->
+            val id = c.getMediaItemAt(i).mediaId
+            Entry(i, id, "$id#${seen.merge(id, 1, Int::plus)}")
         }
     }
 
@@ -107,7 +112,13 @@ internal class PlayerUi(val c: Player) {
 
     fun move(from: Int, to: Int) { if (from != to) c.moveMediaItem(from, to) }
     fun remove(index: Int) = c.removeMediaItem(index)
-    fun clearUpcoming() = c.removeMediaItems(c.currentMediaItemIndex + 1, c.mediaItemCount)
+    /** Empties the queue; the album that was playing still carries on. */
+    fun clearQueue() { for (e in readUpcoming().reversed()) c.removeMediaItem(e.index) }
+    fun changeVolume(to: Int) {
+        if (!c.isCommandAvailable(Player.COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS)) return
+        volume = to
+        c.setDeviceVolume(to, 0)
+    }
     fun jumpTo(index: Int) { c.seekToDefaultPosition(index); c.prepare(); c.play() }
 }
 
@@ -142,13 +153,13 @@ internal fun QueueScreen(player: PlayerUi, tracks: List<Track>, now: Track, onCl
         val key = order.dragged ?: return
         order.dragged = null; order.offset = 0f
         val from = order.base.firstOrNull { it.key == key } ?: return
-        player.move(from.index, order.base.first().index + order.rows.indexOfFirst { it.key == key })
+        player.move(from.index, order.base[order.rows.indexOfFirst { it.key == key }].index)
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Row(Modifier.padding(start = 20.dp, end = 8.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Queue", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            if (order.rows.isNotEmpty()) SmallButton("Clear") { player.clearUpcoming() }
+            if (order.rows.isNotEmpty()) SmallButton("Clear") { player.clearQueue() }
             IconButton(onClose) { Icon(Icons.Rounded.KeyboardArrowDown, "Close queue", tint = Color.White) }
         }
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 16.dp)) {
@@ -157,21 +168,23 @@ internal fun QueueScreen(player: PlayerUi, tracks: List<Track>, now: Track, onCl
                     Label("Now playing")
                     SongRow(now, titleColour = Lavender) { Text(fmt(now.durationMs), color = Sub, fontSize = 13.sp, modifier = Modifier.padding(end = 12.dp)) }
                     val left = order.rows.sumOf { byId[it.id]?.durationMs ?: 0 } / 60_000
-                    Label(if (order.rows.isEmpty()) "Nothing up next" else "Up next · ${order.rows.size} ${if (order.rows.size == 1) "song" else "songs"}, $left min")
-                    if (order.rows.isEmpty()) Text("Use ⋮ on any song, or the buttons on an album, to add songs here.", color = Sub, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp))
+                    Label(if (order.rows.isEmpty()) "Queue is empty" else "Up next · ${order.rows.size} ${if (order.rows.size == 1) "song" else "songs"}, $left min")
+                    Text(
+                        if (order.rows.isEmpty()) "The album or list you are playing carries on by itself. To play something else first, use ⋮ on a song, or the buttons on an album."
+                        else "After these, the album or list you were playing carries on.", color = Sub, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp))
                 }
             }
             itemsIndexed(order.rows, key = { _, e -> e.key }) { i, e ->
                 val dragging = order.dragged == e.key
                 val t = byId[e.id] ?: Track(e.id, "", "No longer in library")
-                fun shift(by: Int): Boolean { player.move(e.index, e.index + by); return true }
+                fun shift(by: Int): Boolean { player.move(e.index, order.base[i + by].index); return true }
                 Row(
                     // Neighbours slide out of the way; the dragged row follows the finger.
                     (if (dragging) Modifier.zIndex(1f).graphicsLayer { translationY = order.offset; scaleX = 1.02f; scaleY = 1.02f } else Modifier.animateItem())
                         .then(if (dragging) Modifier.padding(horizontal = 6.dp).glass(12.dp) else Modifier),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SongRow(t, Modifier.weight(1f).tap { player.jumpTo(e.index) }, status = if (e.queued) ({ Text("Added by you", color = Lavender, fontSize = 12.sp) }) else null) {
+                    SongRow(t, Modifier.weight(1f).tap { player.jumpTo(e.index) }) {
                         IconButton({ player.remove(e.index) }) { Icon(Icons.Rounded.Close, "Remove ${t.title} from queue", tint = Sub) }
                         Box(
                             Modifier.size(44.dp).semantics {

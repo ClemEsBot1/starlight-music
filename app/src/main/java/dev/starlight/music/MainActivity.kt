@@ -365,19 +365,20 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, playback: Playbac
 
 // ---------- Player ----------
 @Composable
-private fun PlayerScreen(repo: Repo, player: PlayerUi, t: Track, onBack: () -> Unit, onQueue: () -> Unit, onLyrics: () -> Unit) {
+internal fun PlayerScreen(repo: Repo, player: PlayerUi, t: Track, onBack: () -> Unit, onQueue: () -> Unit, onLyrics: () -> Unit) {
     val c = player.c
     val pos = position(c, false)
     val dur = c.duration.takeIf { it > 0 } ?: t.durationMs
     Box(Modifier.fillMaxSize().background(Night1)) {
         DynamicBackground(t.path)
         Column(Modifier.fillMaxSize().systemBarsPadding().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onBack) { Icon(Icons.Rounded.KeyboardArrowDown, "Close", tint = Color.White) }
+                Spacer(Modifier.weight(1f))
+                OutputButton()
             }
-            Spacer(Modifier.weight(1f))
-            Cover(t.path, Modifier.fillMaxWidth().aspectRatio(1f), 20.dp)
-            Spacer(Modifier.height(28.dp))
+            // The cover takes whatever height the controls leave, so everything fits on small screens too.
+            Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = 16.dp), Alignment.Center) { Cover(t.path, Modifier.aspectRatio(1f), 20.dp) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(t.title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -400,12 +401,13 @@ private fun PlayerScreen(repo: Repo, player: PlayerUi, t: Track, onBack: () -> U
                 }
                 IconButton({ c.seekToNext() }) { Icon(Icons.Rounded.SkipNext, "Next", tint = Color.White, modifier = Modifier.size(36.dp)) }
             }
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(8.dp))
+            VolumeControl(player)
+            Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 PlayerButton(Icons.Rounded.Lyrics, "Lyrics", onLyrics)
                 PlayerButton(Icons.AutoMirrored.Rounded.QueueMusic, "Queue", onQueue)
             }
-            Spacer(Modifier.weight(1f))
         }
     }
 }

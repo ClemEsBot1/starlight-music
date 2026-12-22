@@ -39,6 +39,7 @@ class PlaybackService : MediaSessionService() {
                 true,
             )
             .setHandleAudioBecomingNoisy(true)
+            .setDeviceVolumeControlEnabled(true) // lets the player screen show and change the phone's media volume
             .build()
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) = save()
