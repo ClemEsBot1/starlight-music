@@ -45,50 +45,30 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 
-data class Word(val timeMs: Long, val text: String)
-
-/** A lyric line. [words] (with [endMs]) is present only when the lyrics carry real per-word timing. */
-data class LyricLine(val timeMs: Long, val text: String, val words: List<Word>? = null, val endMs: Long? = null)
+/** A lyric line; [timeMs] is -1 when the lyrics are not synced. */
+data class LyricLine(val timeMs: Long, val text: String)
 
 private val TAG = Regex("""\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)]""")
-private val WORD_TAG = Regex("""<(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)>""")
+/** Removes word times (`<00:11.69>`), keeping line times. */
+fun stripWords(lyrics: String) = lyrics.replace(Regex("""<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>"""), "")
+
 private fun ms(min: String, sec: String) = min.toLong() * 60_000 + Math.round(sec.replace(':', '.').toDouble() * 1000)
 
-/**
- * Parses LRC, including word-timed ("enhanced") LRC: `[00:11.690]<00:11.690>Good <00:12.528>morning<00:13.173>`.
- * Returns synced lines, or null when the text has no timestamps (plain lyrics).
- */
+/** Parses LRC. Returns synced lines, or null when the text has no timestamps (plain lyrics). */
 fun parseLrc(text: String): List<LyricLine>? {
     val out = mutableListOf<LyricLine>()
     text.lineSequence().forEach { raw ->
         val tags = TAG.findAll(raw).toList()
         if (tags.isEmpty()) return@forEach
-        val body = raw.substring(tags.last().range.last + 1)
-        val marks = WORD_TAG.findAll(body).toList()
-        var words: List<Word>? = null
-        var end: Long? = null
-        if (marks.isNotEmpty()) {
-            words = marks.mapIndexed { i, m ->
-                Word(ms(m.groupValues[1], m.groupValues[2]), body.substring(m.range.last + 1, marks.getOrNull(i + 1)?.range?.first ?: body.length))
-            }
-            // A trailing tag with no text marks when the line ends.
-            if (words.last().text.isEmpty()) { end = words.last().timeMs; words = words.dropLast(1) }
-            if (words.isEmpty()) words = null
-        }
-        val plain = WORD_TAG.replace(body, "").trim()
-        tags.forEach { m -> out += LyricLine(ms(m.groupValues[1], m.groupValues[2]), plain, words, end) }
+        val words = stripWords(raw.substring(tags.last().range.last + 1)).trim()
+        tags.forEach { m -> out += LyricLine(ms(m.groupValues[1], m.groupValues[2]), words) }
     }
     return out.sortedBy { it.timeMs }.takeIf { it.isNotEmpty() }
 }
@@ -98,11 +78,10 @@ fun activeLine(lines: List<LyricLine>, pos: Long): Int = lines.indexOfLast { it.
 
 /**
  * Full-screen lyrics in the style of Beautiful Lyrics: a slowly turning, heavily blurred cover
- * behind big bold lines. The current line fills left-to-right as it's sung; distant lines blur out.
+ * behind big bold lines. The current line lights up; distant lines blur out.
  */
 @Composable
 fun LyricsScreen(repo: Repo, track: Track, position: Long, onSeek: (Long) -> Unit, onClose: () -> Unit) {
-    val timing = rememberTiming(repo)
     val work = repo.work.items.filter { it.id == track.id }
     val synced = remember(track.lyrics) { track.lyrics?.let(::parseLrc) }
     val lines = synced ?: track.lyrics?.lines()?.map { LyricLine(-1, it) }.orEmpty()
@@ -116,9 +95,8 @@ fun LyricsScreen(repo: Repo, track: Track, position: Long, onSeek: (Long) -> Uni
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                     Text(track.title, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(track.artist, color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (track.lyricState > LyricState.NONE) LyricStatus(track, work)
+                    if (track.lyricState == LyricState.TEXT || work.any { it.active }) LyricStatus(track, work)
                 }
-                if (track.lyricState in LyricState.TEXT..LyricState.SOME_WORDS && work.none { it.active }) SmallButton("Get timing") { timing(listOf(track)) }
                 if (work.any { it.active }) CancelButton(repo, track, work)
                 IconButton(onClose) { Icon(Icons.Rounded.KeyboardArrowDown, "Close lyrics", tint = Color.White) }
             }
@@ -132,7 +110,7 @@ fun LyricsScreen(repo: Repo, track: Track, position: Long, onSeek: (Long) -> Uni
             if (lines.isEmpty()) {
                 Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
                     Text("No lyrics yet", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                    val last = work.lastOrNull { it.kind == Kind.LYRICS }
+                    val last = work.lastOrNull()
                     if (last != null) Text(last.note.ifEmpty { "Searching…" }, color = Sub, modifier = Modifier.padding(top = 6.dp))
                     Spacer(Modifier.size(16.dp))
                     SmallButton("Find lyrics", last?.active != true) { repo.findLyrics(listOf(track)) }
@@ -149,7 +127,7 @@ fun LyricsScreen(repo: Repo, track: Track, position: Long, onSeek: (Long) -> Uni
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     itemsIndexed(lines) { i, line ->
-                        LyricRow(line, synced?.getOrNull(i + 1)?.timeMs, position, i, active, synced != null) { if (line.timeMs >= 0) onSeek(line.timeMs) }
+                        LyricRow(line, i, active, synced != null) { if (line.timeMs >= 0) onSeek(line.timeMs) }
                     }
                 }
             }
@@ -158,7 +136,7 @@ fun LyricsScreen(repo: Repo, track: Track, position: Long, onSeek: (Long) -> Uni
 }
 
 @Composable
-private fun LyricRow(line: LyricLine, nextMs: Long?, position: Long, i: Int, active: Int, synced: Boolean, onTap: () -> Unit) {
+private fun LyricRow(line: LyricLine, i: Int, active: Int, synced: Boolean, onTap: () -> Unit) {
     val distance = if (synced && active >= 0) abs(i - active) else 0
     val isActive = synced && i == active
     val scale by animateFloatAsState(if (isActive || !synced) 1f else 0.94f, spring(dampingRatio = 0.8f, stiffness = 300f), label = "scale")
@@ -168,7 +146,7 @@ private fun LyricRow(line: LyricLine, nextMs: Long?, position: Long, i: Int, act
     val blurDp = if (Build.VERSION.SDK_INT >= 31) (distance.coerceAtMost(4) * 1.2f).dp else 0.dp
     val style = TextStyle(fontSize = 30.sp, lineHeight = 38.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
     Text(
-        if (isActive) sungText(line, nextMs, position) else AnnotatedString(line.text.ifBlank { "♪" }),
+        line.text.ifBlank { "♪" },
         style = style,
         modifier = Modifier
             .fillMaxWidth()
@@ -177,34 +155,6 @@ private fun LyricRow(line: LyricLine, nextMs: Long?, position: Long, i: Int, act
             .graphicsLayer { scaleX = scale; scaleY = scale; this.alpha = alpha; transformOrigin = TransformOrigin(0f, 0.5f) }
             .blur(blurDp),
     )
-}
-
-private val Dim = Color.White.copy(alpha = 0.42f)
-
-/**
- * The active line, coloured as it is sung. With word timing, each word fills across its own
- * duration (until the next word starts), so the fill follows the singer's real pace.
- * Without word timing the whole line lights up at once: guessing a pace looks wrong.
- */
-fun sungText(line: LyricLine, nextMs: Long?, pos: Long): AnnotatedString = buildAnnotatedString {
-    val words = line.words
-    if (words == null) {
-        withStyle(SpanStyle(color = Color.White)) { append(line.text.ifBlank { "♪" }) }
-        return@buildAnnotatedString
-    }
-    words.forEachIndexed { i, w ->
-        val end = words.getOrNull(i + 1)?.timeMs ?: line.endMs ?: nextMs ?: (w.timeMs + 600)
-        // Cap a word's fill at 1.5 s so a held note before a pause doesn't crawl.
-        val dur = (end - w.timeMs).coerceIn(1, 1500)
-        val f = ((pos - w.timeMs).toFloat() / dur).coerceIn(0f, 1f)
-        val chars = f * w.text.length
-        val full = chars.toInt().coerceAtMost(w.text.length)
-        withStyle(SpanStyle(color = Color.White)) { append(w.text, 0, full) }
-        if (full < w.text.length) {
-            withStyle(SpanStyle(color = lerp(Dim, Color.White, chars - full))) { append(w.text[full]) }
-            withStyle(SpanStyle(color = Dim)) { append(w.text, full + 1, w.text.length) }
-        }
-    }
 }
 
 /** Cover art blown up, blurred and slowly rotating: the "dynamic background". */

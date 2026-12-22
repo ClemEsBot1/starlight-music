@@ -13,7 +13,7 @@ import android.os.Looper
 import android.os.PowerManager
 
 /**
- * Keeps lyric searches and word timing going while the app is closed or the screen is off. The work itself
+ * Keeps lyric searches going while the app is closed or the screen is off. The work itself
  * lives in Repo.work; this only holds the process awake and shows progress, with Pause and Cancel buttons.
  */
 class WorkService : Service() {
@@ -70,7 +70,7 @@ class WorkService : Service() {
 
     private fun notification(text: String): Notification {
         getSystemService(NotificationManager::class.java)
-            .createNotificationChannel(NotificationChannel("work", "Lyrics and word timing", NotificationManager.IMPORTANCE_LOW))
+            .createNotificationChannel(NotificationChannel("work", "Lyric searches", NotificationManager.IMPORTANCE_LOW))
         fun action(label: String, action: String) = Notification.Action.Builder(
             null, label, PendingIntent.getService(this, 0, Intent(this, WorkService::class.java).setAction(action), PendingIntent.FLAG_IMMUTABLE),
         ).build()
@@ -91,8 +91,7 @@ class WorkService : Service() {
         private const val PAUSE = "pause"
         private const val CANCEL = "cancel"
 
-        // Songs timed because they are playing don't count: playback already keeps the app alive.
-        private fun wanted(repo: Repo) = !repo.work.paused && repo.work.items.any { it.active && !it.auto }
+        private fun wanted(repo: Repo) = !repo.work.paused && repo.work.items.any { it.active }
 
         fun startIfNeeded(ctx: Context, repo: Repo) {
             if (!wanted(repo)) return

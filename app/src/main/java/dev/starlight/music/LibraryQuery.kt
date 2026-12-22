@@ -4,7 +4,7 @@ import java.text.Normalizer
 
 enum class SearchIn(val label: String) { ALL("Everything"), TITLE("Song"), ARTIST("Artist"), ALBUM("Album") }
 enum class SortBy(val label: String) { ALBUM("Album"), TITLE("Song"), ARTIST("Artist"), YEAR("Year"), LENGTH("Length") }
-enum class LyricChoice(val label: String) { ANY("Any"), WITH("Has lyrics"), TIMED("Word timing"), WITHOUT("Lyrics missing") }
+enum class LyricChoice(val label: String) { ANY("Any"), WITH("Has lyrics"), WITHOUT("Lyrics missing") }
 
 /** What the Library shows: search, filters and order. Pure; see LogicTest. */
 data class LibraryQuery(
@@ -30,7 +30,6 @@ data class LibraryQuery(
                 when (lyrics) {
                     LyricChoice.ANY -> true
                     LyricChoice.WITH -> t.lyricState >= LyricState.TEXT
-                    LyricChoice.TIMED -> t.lyricState == LyricState.WORDS
                     LyricChoice.WITHOUT -> t.lyricState == LyricState.NONE
                 } && (words.isEmpty() || matches(t, words))
         }

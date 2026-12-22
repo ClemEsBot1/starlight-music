@@ -14,8 +14,6 @@ android {
         minSdk = 30 // Android 11+: "All files access" is needed to move music files
         targetSdk = 35
         versionCode = (System.getenv("VERSION_CODE") ?: "1").toInt()
-        // The AI timing runtime is 15 MB+ per CPU type; Android 11+ phones are practically all arm64.
-        ndk { abiFilters += "arm64-v8a" }
         versionName = System.getenv("VERSION_NAME") ?: "1.0"
     }
 
@@ -44,7 +42,6 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
-    packaging { jniLibs { useLegacyPackaging = true } } // compressed: smaller update downloads
 }
 
 dependencies {
@@ -57,7 +54,6 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.media3:media3-exoplayer:1.6.1")
     implementation("androidx.media3:media3-session:1.6.1")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     testImplementation("junit:junit:4.13.2")
 }

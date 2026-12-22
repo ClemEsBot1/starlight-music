@@ -41,53 +41,16 @@ class LogicTest {
         assertEquals(listOf(Missing(1, "One"), Have(visible[0]), Missing(3, "Three")), rows)
     }
 
-    @Test fun wordsFillAtTheirOwnPace() {
-        val line = parseLrc("[00:00.000]<00:00.000>ab<00:00.200>cdef<00:01.000>")!!.single()
-        fun white(pos: Long) = sungText(line, null, pos).spanStyles.filter { it.item.color == androidx.compose.ui.graphics.Color.White }.sumOf { it.end - it.start }
-        assertEquals(2, white(200))   // first word sung fast (200 ms): already full
-        assertEquals(4, white(600))   // second word (800 ms) half way: 2 of its 4 chars
-        val plain = parseLrc("[00:01.00]no word timing")!!.single()
-        assertEquals(plain.text.length, sungText(plain, 5000, 1000).spanStyles.single().let { it.end - it.start }) // whole line lit at once
-    }
-
-    @Test fun syllableRules() {
-        fun cut(w: String) = (syllables(w) + w.length).zipWithNext { a, b -> w.substring(a, b) }.joinToString("-")
-        for (w in "stron-ger|mor-ning|lit-tle|love|liked|wan-ted|I|yeah|mo-ther|beau-ti-ful|808|through|don't".split("|")) assertEquals(w, cut(w.replace("-", "")))
-    }
-
-    @Test fun isolatorPassesAudioThroughUnchangedWhenAllOfItIsVoice() = kotlinx.coroutines.runBlocking {
-        val n = 700_000 // more than one block, not a whole number of them
-        val l = FloatArray(n) { kotlin.math.sin(it * 0.05f) * 0.5f }; val r = FloatArray(n) { kotlin.math.sin(it * 0.021f + 1) * 0.3f }
-        val out = FloatArray(n); var at = 0
-        val iso = VoiceIsolator({ it.copyOf() }) { x, k -> System.arraycopy(x, 0, out, at, k); at += k }
-        for (i in 0 until n step 1152) { val k = minOf(1152, n - i); iso.push(l.copyOfRange(i, i + k), r.copyOfRange(i, i + k), k) }
-        iso.finish()
-        assertEquals(n, at) // same length, so times stay right
-        // Not the very ends: the tones start and stop abruptly there, and only what is below 11 kHz is kept.
-        val worst = (3000 until n - 3000).maxOf { kotlin.math.abs(out[it] - (l[it] + r[it]) / 2) }
-        assertEquals(0f, worst, 0.002f)
-    }
-
-    @Test fun oldWordTimingIsDroppedOnce() {
-        val w = "[00:01.000]<00:01.000>Hi <00:01.500>you<00:02.000>"
-        val lib = Library(listOf(Track("a", "/a", "A", lyrics = w, aiTimed = true), Track("b", "/b", "B", lyrics = w, aiTimed = true, timingVersion = TIMING_VERSION))).dropOldTiming()
-        assertEquals("[00:01.000]Hi you", lib.tracks[0].lyrics)
-        assertEquals(LyricState.LINES, lib.tracks[0].lyricState)
-        assertEquals(w, lib.tracks[1].lyrics)
-    }
-
-    @Test fun alignsWordsToModelOutput() {
-        // Fake model output: blank everywhere except "HI" at frame 50 and "YO" at frame 90.
-        val lp = FloatArray(200 * SYMBOLS) { -12f }
-        for (f in 0 until 200) lp[f * SYMBOLS] = -0.01f
-        fun say(f: Int, symbol: Int) { lp[f * SYMBOLS] = -12f; lp[f * SYMBOLS + symbol] = -0.01f }
-        say(50, 11); say(52, 10); say(60, 4); say(90, 22); say(92, 8)
-        val a = alignWords(lp, 0, 200, listOf("Hi,", "808", "yo!"))!!
-        assertEquals(listOf(50, -1, 90), a.start.toList())
-        val line = parseLrc(addWordTiming("[00:01.000]Hi, 808 yo!\n[00:03.500]end", lp)!!)!![0]
-        assertEquals(listOf(960L, 1060L, 1760L), line.words!!.map { it.timeMs })
-        // Nothing resembling the words: leave the line alone rather than guess.
-        assertNull(addWordTiming("[00:01.000]quick brown foxes", lp))
+    @Test fun libraryFromVersion118StillLoads() {
+        val old = """{"tracks":[{"id":"a","path":"/a","title":"A","lyrics":"[00:04.000]<00:04.000>Hi <00:04.500>you<00:05.000>","lyricsVersion":3,"timingVersion":2,"aiTimed":true},
+            {"id":"b","path":"/b","title":"B","lyrics":"[00:01.00]fine","lyricsVersion":3}],"liked":["b"],"timingQueued":2,
+            "pending":[{"id":"a","kind":"TIMING"}],"paused":false}"""
+        val lib = json.decodeFromString(Library.serializer(), old).dropWordTiming()
+        assertEquals("[00:04.000]Hi you", lib.tracks[0].lyrics)
+        assertEquals(true, lib.tracks[0].lyricsVersion < LYRICS_VERSION) // its line times may have been moved: fetched again
+        assertEquals("[00:01.00]fine", lib.tracks[1].lyrics)
+        assertEquals(LYRICS_VERSION, lib.tracks[1].lyricsVersion)
+        assertEquals(listOf("b"), lib.liked)
     }
 
     @Test fun lyricsMustBeByTheRightArtist() {
@@ -107,7 +70,7 @@ class LogicTest {
         fun t(id: String, title: String, artist: String, album: String, year: Int?, sec: Int, main: String = artist, genre: String = "Hip-Hop", lyrics: String? = null) =
             Track(id, "/$id", title, artist, album, main, 1, year = year, genre = genre, durationMs = sec * 1000L, categorised = true, lyrics = lyrics)
         val all = listOf(
-            t("a", "Otis", "Kanye West & JAY-Z", "Watch the Throne", 2011, 195, "JAY-Z & Kanye West", lyrics = "[00:01.000]<00:01.000>word <00:01.500>timed"),
+            t("a", "Otis", "Kanye West & JAY-Z", "Watch the Throne", 2011, 195, "JAY-Z & Kanye West", lyrics = "[00:01.00]synced"),
             t("b", "Graduation Day", "Kanye West", "The College Dropout", 2004, 81),
             t("c", "Stronger", "Kanye West", "Graduation", 2007, 311, lyrics = "plain text"),
             t("d", "Life of the Party", "Kanye West & André 3000", "Donda", 2021, 391, "Kanye West"),
@@ -126,7 +89,6 @@ class LogicTest {
         assertEquals("bcadef", ids(LibraryQuery(sort = SortBy.YEAR)))      // no year goes last
         assertEquals("dcafeb", ids(LibraryQuery(sort = SortBy.LENGTH, reversed = true)))
         assertEquals("f", ids(LibraryQuery(genres = setOf("Anthem"))))
-        assertEquals("a", ids(LibraryQuery(lyrics = LyricChoice.TIMED)))
         assertEquals(setOf('a', 'c'), ids(LibraryQuery(lyrics = LyricChoice.WITH)).toSet())
         assertEquals("a", ids(LibraryQuery(artists = setOf("JAY-Z & Kanye West"))))
         assertEquals(2, LibraryQuery(text = "x", years = 2000..2001, genres = setOf("y")).filters)
@@ -149,8 +111,6 @@ class LogicTest {
         assertEquals(LyricState.NONE, lyricState(null))
         assertEquals(LyricState.TEXT, lyricState("just some words\nand more"))
         assertEquals(LyricState.LINES, lyricState("[00:01.00]line one\n[00:02.00]line two"))
-        assertEquals(LyricState.WORDS, lyricState("[00:01.000]<00:01.000>line <00:01.500>one"))
-        assertEquals(LyricState.SOME_WORDS, lyricState("[00:01.000]<00:01.000>line <00:01.500>one\n[00:02.00]line two"))
         // No lyrics to find: interludes always, other songs once a search came back empty.
         val song = Track("a", "/a", "Runaway")
         assertEquals(LyricState.NONE, song.lyricState)
@@ -169,45 +129,33 @@ class LogicTest {
     @Test fun workQueue() {
         val gates = mutableMapOf<String, CompletableDeferred<Unit>>()
         val log = mutableListOf<String>()
-        val q = WorkQueue(CoroutineScope(Dispatchers.Unconfined), mapOf(Kind.LYRICS to 2, Kind.TIMING to 1)) { w ->
-            val key = "${w.kind.name[0]}${w.id}"
-            log += key
-            gates.getOrPut(key) { CompletableDeferred() }.await()
+        val q = WorkQueue(CoroutineScope(Dispatchers.Unconfined), 2) { w ->
+            log += w.id
+            gates.getOrPut(w.id) { CompletableDeferred() }.await()
             if (w.id == "bad") error("boom") else WorkState.GOOD to "ok"
         }
-        fun state(id: String, k: Kind) = q.items.firstOrNull { it.id == id && it.kind == k }?.state
-        fun done(key: String) { gates.getValue(key).complete(Unit) }
+        fun state(id: String) = q.items.firstOrNull { it.id == id }?.state
+        fun done(id: String) { gates.getValue(id).complete(Unit) }
 
-        q.add(listOf("a", "b", "c"), Kind.LYRICS)
-        q.add(listOf("a", "a", "d"), Kind.TIMING)
-        q.add(listOf("a"), Kind.LYRICS) // already running: ignored
-        // Two searches at once; a's timing waits for a's search, so d is timed first.
-        assertEquals(listOf("La", "Lb", "Td"), log)
-        done("La")
-        assertEquals(listOf("La", "Lb", "Td", "Lc"), log)
-        q.add(listOf("bad"), Kind.TIMING, front = true)
-        done("Td")
-        assertEquals("Tbad", log.last()) // jumped ahead of a
-        done("Tbad")
-        assertEquals(WorkState.FAILED, state("bad", Kind.TIMING))
-        assertEquals("Ta", log.last()) // one failure doesn't stop the queue
-        q.stop()
-        assertEquals(listOf("a", "d", "bad"), q.items.map { it.id }.sortedBy { listOf("a", "d", "bad").indexOf(it) })
-        assertEquals(true, q.items.none { it.active })
-        q.add(listOf("e"), Kind.TIMING)
-        assertEquals("Te", log.last()) // still works after a stop
-
-        q.add(listOf("f"), Kind.TIMING)
+        q.add(listOf("a", "bad", "c", "d"))
+        q.add(listOf("a", "c")) // running and waiting already: ignored
+        assertEquals(listOf("a", "bad"), log) // two at a time
+        done("bad")
+        assertEquals(WorkState.FAILED, state("bad"))
+        assertEquals(listOf("a", "bad", "c"), log) // one failure doesn't stop the queue
         q.pause()
-        assertEquals(listOf(WorkState.QUEUED, WorkState.QUEUED), listOf("e", "f").map { state(it, Kind.TIMING) })
-        q.add(listOf("g"), Kind.LYRICS)
-        assertEquals("Te", log.last()) // nothing starts while paused
+        assertEquals(listOf(WorkState.QUEUED, WorkState.QUEUED), listOf("a", "c").map(::state))
+        q.add(listOf("e"))
+        assertEquals("c", log.last()) // nothing starts while paused
         q.resume()
-        assertEquals(listOf("Lg", "Te"), log.takeLast(2)) // the interrupted song starts over
-        assertEquals(WorkState.QUEUED, state("f", Kind.TIMING))
-        q.cancel("e", Kind.TIMING)
-        assertEquals(null, state("e", Kind.TIMING))
-        assertEquals("Tf", log.last()) // the next song takes its place
+        assertEquals(listOf("a", "c"), log.takeLast(2)) // interrupted songs start over
+        q.cancel("a")
+        assertEquals(null, state("a"))
+        assertEquals("d", log.last()) // the next song takes its place
+        q.stop()
+        assertEquals(listOf("bad"), q.items.map { it.id }) // results stay
+        q.add(listOf("f"))
+        assertEquals("f", log.last()) // still works after a stop
     }
 
     @Test(expected = IllegalStateException::class) fun mergeRejectsForeignPlan() {

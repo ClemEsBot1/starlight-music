@@ -3,6 +3,12 @@
 Shown inside the app (tap the version number) and used as the notes of each GitHub release.
 Add a section for the next version before pushing: `## 1.<number of the next workflow run> (date)`.
 
+## 1.19 (2026-12-22)
+- Word and syllable timing is gone: it was not accurate enough. The whole line lights up as it is sung.
+- Lyrics that had word timing are fetched again, because it could also move whole lines.
+- The timing models are deleted from your phone, which frees up to 121 MB.
+- The app is a much smaller download again and works on all Android 11 phones, not only 64-bit ARM.
+
 ## 1.18 (2026-12-22)
 - Much better word timing: your phone now isolates the voice before listening for the words.
 - Lyrics fill syllable by syllable.

@@ -8,7 +8,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,8 +15,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -43,7 +40,7 @@ class Repo(private val ctx: Context) {
     /** Result of the last job. */
     var message by mutableStateOf<String?>(null)
 
-    private fun load() = runCatching { json.decodeFromString<Library>(file.readText()).dropOldTiming() }.getOrDefault(Library())
+    private fun load() = runCatching { json.decodeFromString<Library>(file.readText()).dropWordTiming() }.getOrDefault(Library())
 
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     private var serviceAsked = false // main thread only; at most one start request a second
@@ -66,9 +63,9 @@ class Repo(private val ctx: Context) {
 
     private fun write() = synchronized(fileLock) {
         synchronized(this) { writePending = false }
-        val waiting = unrestored + work.items.filter { it.active && !it.auto }.map { Pending(it.id, it.kind) }
+        val waiting = unrestored + work.items.filter { it.active }.map { it.id }
         val tmp = File(file.path + ".tmp")
-        tmp.writeText(json.encodeToString(Library.serializer(), lib.copy(pending = waiting, paused = work.paused)))
+        tmp.writeText(json.encodeToString(Library.serializer(), lib.copy(waiting = waiting, paused = work.paused)))
         tmp.renameTo(file)
     }
 
@@ -175,15 +172,14 @@ class Repo(private val ctx: Context) {
         return summary
     }
 
-    // ---------- Lyrics and word timing ----------
-    private val ai = AiTimer(ctx)
-    private val aiLock = Mutex()
-    val aiDownloadMb get() = ai.downloadMb
-    var aiReady by mutableStateOf(ai.ready)
-        private set
+    // ---------- Lyrics ----------
+    init {
+        // Models of the word timing that versions 1.12 to 1.18 had: 121 MB nobody needs any more.
+        scope.launch { ctx.filesDir.listFiles { f -> ".onnx" in f.name }?.forEach { it.delete() } }
+    }
 
-    /** Every lyric search and timing job goes through here: 4 searches at a time, one song listened to at a time. */
-    val work = WorkQueue(scope, mapOf(Kind.LYRICS to 4, Kind.TIMING to 1), ::workChanged) { if (it.kind == Kind.LYRICS) search(it) else time(it) }
+    /** Every lyric search goes through here, 4 at a time. */
+    val work = WorkQueue(scope, 4, ::workChanged, ::search)
 
     private fun workChanged() {
         writeSoon()
@@ -191,15 +187,15 @@ class Repo(private val ctx: Context) {
         main.post { if (!serviceAsked) { serviceAsked = true; main.postDelayed({ serviceAsked = false }, 1000); WorkService.startIfNeeded(ctx, this) } }
     }
 
-    /** Waiting jobs from the last run, until [restoreWork] puts them back in the queue. */
-    private var unrestored = lib.pending
+    /** Waiting searches from the last run, until [restoreWork] puts them back in the queue. */
+    private var unrestored = lib.waiting
 
     /** Carries on where the app left off when it was closed or updated. */
     fun restoreWork() {
         val old = unrestored.ifEmpty { return }
         if (lib.paused) work.pause()
         resultsSeen = false
-        for (k in Kind.entries) work.add(old.filter { it.kind == k }.map { it.id }, k)
+        work.add(old)
         unrestored = emptyList()
     }
 
@@ -210,40 +206,18 @@ class Repo(private val ctx: Context) {
 
     /** One line about the queue for the banner, or null when there is nothing new to tell. */
     val workSummary: String? get() {
-        val mine = work.items.filterNot { it.auto }
-        val searches = mine.count { it.active && it.kind == Kind.LYRICS }
-        val timings = mine.count { it.active && it.kind == Kind.TIMING }
-        if (searches + timings > 0) return listOfNotNull(
-            "Paused".takeIf { work.paused },
-            "Finding lyrics: $searches left".takeIf { searches > 0 }, "Word timing: $timings left".takeIf { timings > 0 },
-        ).joinToString("  ·  ")
-        if (resultsSeen || mine.isEmpty()) return null
-        return "Done: ${mine.count { it.state == WorkState.GOOD }} of ${mine.size} songs updated"
+        val searches = work.items.count { it.active }
+        if (searches > 0) return (if (work.paused) "Paused  ·  " else "") + "Finding lyrics: $searches left"
+        if (resultsSeen || work.items.isEmpty()) return null
+        return "Done: lyrics for ${work.items.count { it.state == WorkState.GOOD }} of ${work.items.size} songs"
     }
 
-    fun findLyrics(songs: List<Track>) { resultsSeen = false; work.add(songs.map { it.id }, Kind.LYRICS) }
-
-    /** Once per [TIMING_VERSION]: people who already use AI timing get all their songs (re)done without asking again. */
-    fun timeAllOnce() {
-        if (!ai.chosen || lib.timingQueued >= TIMING_VERSION) return
-        update { it.copy(timingQueued = TIMING_VERSION) }
-        val todo = lib.tracks.visible().filter { it.timingVersion < TIMING_VERSION && it.lyricState in LyricState.TEXT..LyricState.SOME_WORDS }
-        if (todo.isNotEmpty()) getTiming(todo)
-    }
-
-    /** Queues word timing. Songs without lyrics get a search first; the timing job waits for it. */
-    fun getTiming(songs: List<Track>) {
-        val sung = songs.filter { it.lyricState != LyricState.WORDLESS }
-        if (sung.isEmpty()) return
-        resultsSeen = false
-        work.add(sung.filter { it.lyrics == null }.map { it.id }, Kind.LYRICS)
-        work.add(sung.map { it.id }, Kind.TIMING)
-    }
+    fun findLyrics(songs: List<Track>) { resultsSeen = false; work.add(songs.map { it.id }) }
 
     fun retryFailed() {
         val failed = work.items.filter { it.state == WorkState.FAILED }
         resultsSeen = false
-        for (k in Kind.entries) work.add(failed.filter { it.kind == k }.map { it.id }, k)
+        work.add(failed.map { it.id })
     }
 
     /** One-time upgrade: lyrics from an older lookup are fetched again. */
@@ -255,25 +229,16 @@ class Repo(private val ctx: Context) {
         if (old.isNotEmpty()) findLyrics(old)
     }
 
-    /** Called when a song starts playing: if it needs the model, it goes to the front of the queue. */
-    fun aiOnPlay(t: Track?) {
-        work.dropAuto()
-        if (t == null || !ai.chosen || t.timingVersion >= TIMING_VERSION || t.lyrics == null || t.lyricState == LyricState.WORDS || t.lyricState == LyricState.WORDLESS) return
-        work.add(listOf(t.id), Kind.TIMING, front = true, auto = true)
-    }
-
     private suspend fun search(w: Work): Pair<WorkState, String> {
         val t = lib.tracks.firstOrNull { it.id == w.id } ?: return WorkState.NOTHING to "Song is no longer in the library"
         val new = try { fetchLyrics(t) } catch (e: java.io.IOException) { return WorkState.FAILED to "Network problem: ${e.message}" }
         currentCoroutineContext().ensureActive() // cancelled or paused meanwhile: change nothing
-        // Never trade word timing (possibly the model's) for lyrics without it.
-        val keep = new != null && t.lyricsVersion == LYRICS_VERSION && t.lyricState >= LyricState.SOME_WORDS && lyricState(new) < LyricState.SOME_WORDS
         update { cur ->
             cur.copy(tracks = cur.tracks.map {
                 when {
                     it.dupKey != t.dupKey -> it // duplicates share lyrics with the copy that was looked up
-                    keep || new == it.lyrics && new != null -> it.copy(lyricsVersion = LYRICS_VERSION)
-                    new != null -> it.copy(lyrics = new, lyricsVersion = LYRICS_VERSION, timingVersion = 0, aiTimed = false)
+                    new == it.lyrics && new != null -> it.copy(lyricsVersion = LYRICS_VERSION)
+                    new != null -> it.copy(lyrics = new, lyricsVersion = LYRICS_VERSION)
                     // Version 2 could store a different artist's song with the same title. Drop what no longer matches.
                     it.lyricsVersion == 2 -> it.copy(lyrics = null, lyricsVersion = LYRICS_VERSION)
                     else -> it.copy(lyricsVersion = LYRICS_VERSION)
@@ -282,46 +247,8 @@ class Repo(private val ctx: Context) {
         }
         return when {
             new == null -> WorkState.NOTHING to "Song has no lyrics (none on LRCLIB)"
-            keep -> WorkState.NOTHING to "Nothing better than what you have"
-            else -> WorkState.GOOD to "Found: " + when (lyricState(new)) {
-                LyricState.WORDS -> "word timing"
-                LyricState.SOME_WORDS -> "word timing on some lines"
-                LyricState.LINES -> "line timing"
-                else -> "text without timing"
-            }
+            else -> WorkState.GOOD to if (lyricState(new) == LyricState.LINES) "Found" else "Found, but not synced to the song"
         }
-    }
-
-    private suspend fun time(w: Work): Pair<WorkState, String> = aiLock.withLock {
-        val t = lib.tracks.firstOrNull { it.id == w.id } ?: return WorkState.NOTHING to "Song is no longer in the library"
-        val before = t.lyrics ?: return WorkState.NOTHING to "No lyrics to time"
-        if (t.lyricState == LyricState.WORDS) return WorkState.GOOD to "Already has word timing"
-        if (!ai.ready) try {
-            ai.download(::open) { work.note(w.id, w.kind, "Downloading models… $it%") }
-        } catch (e: java.io.IOException) {
-            val why = "Model download failed: ${e.message}"
-            work.failWaiting(Kind.TIMING, why)
-            return WorkState.FAILED to why
-        }
-        aiReady = true
-        var problem: String? = null
-        val better = try {
-            ai.time(t.path, before) { work.note(w.id, w.kind, it) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) { // unreadable file, out of memory...: this song fails, the queue goes on
-            android.util.Log.w("Starlight", "AI timing failed for ${t.title}", e)
-            problem = "Could not read the song: ${e.message ?: e.javaClass.simpleName}"; null
-        }
-        update { cur ->
-            cur.copy(tracks = cur.tracks.map {
-                if (it.dupKey != t.dupKey || it.lyrics != before) it
-                else it.copy(lyrics = better ?: before, timingVersion = TIMING_VERSION, aiTimed = it.aiTimed || better != null)
-            })
-        }
-        if (better == null) return if (problem != null) WorkState.FAILED to problem else WorkState.NOTHING to "The model could not follow the vocals"
-        val sung = parseLrc(better).orEmpty().filter { it.text.contains(' ') }
-        WorkState.GOOD to "Word timing on ${sung.count { it.words != null }} of ${sung.size} lines"
     }
 
     // ---------- Blacklist ----------
@@ -419,7 +346,7 @@ class Repo(private val ctx: Context) {
 
     /**
      * Best lyrics LRCLIB has for [t], with line times if possible. Null when it has none; throws on network trouble.
-     * LRCLIB also has word times, but too many are machine-made and wrong: words are timed on the phone instead.
+     * LRCLIB also has word times, but too many of them are wrong.
      */
     private fun fetchLyrics(t: Track): String? {
         class Hit(o: JSONObject) {
@@ -504,7 +431,6 @@ class Repo(private val ctx: Context) {
                     albumArtist = p.albumArtist ?: t.albumArtist, trackNumber = p.trackNumber ?: t.trackNumber,
                     disc = p.disc ?: t.disc, year = p.year ?: t.year,
                     genre = p.genre ?: t.genre, lyrics = p.lyrics ?: t.lyrics,
-                    timingVersion = if (p.lyrics?.contains('<') == true) TIMING_VERSION else if (p.lyrics != null) 0 else t.timingVersion,
                     lyricsVersion = if (p.lyrics != null) LYRICS_VERSION else if (t.lyrics == null && renamed) 0 else t.lyricsVersion, categorised = true,
                 )
                 sorted++

@@ -149,8 +149,7 @@ private fun App(ui: UiState, repo: Repo, controller: MediaController) {
 
     val tracks = repo.lib.tracks
     val now = tracks.firstOrNull { it.id == player.id }
-    LaunchedEffect(Unit) { repo.checkUpdate(); repo.restoreWork(); repo.upgradeLyrics(); repo.timeAllOnce() }
-    LaunchedEffect(now?.id, now?.lyricState, repo.aiReady) { repo.aiOnPlay(now) }
+    LaunchedEffect(Unit) { repo.checkUpdate(); repo.restoreWork(); repo.upgradeLyrics() }
 
     // One shared night sky behind the menus, and the mini player docked under every menu.
     val menu = stack.last().let { it is Screen.Home || it is Screen.Album || it is Screen.Queue || it is Screen.Changelog }
@@ -292,7 +291,6 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, playback: Playbac
     LaunchedEffect(list.isEmpty()) { if (list.isEmpty()) onBack() }
     if (list.isEmpty()) return
     val head = list.first()
-    val timing = rememberTiming(repo)
     val work = repo.work.items.groupBy { it.id }
     val rows = albumRows(list, repo.lib.albums.firstOrNull { it.key == key })
     Box(Modifier.fillMaxSize()) {
@@ -313,14 +311,12 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, playback: Playbac
                         SmallButton("Add to queue") { playback.enqueue(list, false) }
                     }
                     // Whole-album versions of the buttons each song has: only the songs that need it are queued.
-                    fun waiting(t: Track, k: Kind) = work[t.id].orEmpty().any { it.active && it.kind == k }
-                    val noLyrics = list.filter { it.lyricState == LyricState.NONE && !waiting(it, Kind.LYRICS) }
-                    val noTiming = list.filter { it.lyricState != LyricState.WORDS && it.lyricState != LyricState.WORDLESS && !waiting(it, Kind.TIMING) }
+                    fun waiting(t: Track) = work[t.id].orEmpty().any { it.active }
+                    val noLyrics = list.filter { it.lyricState == LyricState.NONE && !waiting(it) }
                     val sung = list.filter { it.lyricState != LyricState.WORDLESS }
-                    Text("Lyrics on ${sung.count { it.lyrics != null }} of ${sung.size} · word timing on ${sung.count { it.lyricState == LyricState.WORDS }}", color = Sub, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+                    Text("Lyrics on ${sung.count { it.lyrics != null }} of ${sung.size}", color = Sub, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SmallButton("Find lyrics (${noLyrics.size})", noLyrics.isNotEmpty()) { repo.findLyrics(noLyrics) }
-                        SmallButton("Get timing (${noTiming.size})", noTiming.isNotEmpty()) { timing(noTiming) }
                     }
                     Spacer(Modifier.height(8.dp))
                 }
@@ -350,13 +346,9 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, playback: Playbac
                     if (key != LIKED && t.id in repo.liked) Icon(Icons.Rounded.Favorite, "Liked", tint = Pink, modifier = Modifier.padding(horizontal = 6.dp).size(16.dp))
                     // The next useful step for this song, if any. Both actions are always in the menu.
                     if (work[t.id].orEmpty().any { it.active }) CancelButton(repo, t, work[t.id].orEmpty())
-                    else when (t.lyricState) {
-                        LyricState.NONE -> IconButton({ repo.findLyrics(listOf(t)) }) { Icon(Icons.Rounded.Search, "Find lyrics for ${t.title}", tint = Lavender) }
-                        LyricState.WORDS, LyricState.WORDLESS -> {}
-                        else -> IconButton({ timing(listOf(t)) }) { Icon(Icons.Rounded.GraphicEq, "Get word timing for ${t.title}", tint = Lavender) }
-                    }
+                    else if (t.lyricState == LyricState.NONE) IconButton({ repo.findLyrics(listOf(t)) }) { Icon(Icons.Rounded.Search, "Find lyrics for ${t.title}", tint = Lavender) }
                     Text(fmt(t.durationMs), color = Sub, fontSize = 13.sp)
-                    SongMenu(repo, t, playback, timing, sel)
+                    SongMenu(repo, t, playback, sel)
                 }
             }
         }

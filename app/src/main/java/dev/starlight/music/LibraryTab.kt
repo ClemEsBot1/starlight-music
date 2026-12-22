@@ -77,7 +77,6 @@ internal fun SelectionBar(repo: Repo, sel: Selection, playback: Playback) {
     val songs = sel.songs(all)
     // Picked songs can leave the library (blacklisted, rescanned).
     LaunchedEffect(songs.isEmpty()) { if (songs.isEmpty()) sel.clear() }
-    val timing = rememberTiming(repo)
     var confirm by remember { mutableStateOf(false) }
     fun then(action: () -> Unit) { action(); sel.clear() }
     Column(Modifier.padding(10.dp, 6.dp, 10.dp, 0.dp).fillMaxWidth().glass(16.dp).background(Lavender.copy(alpha = 0.12f)).padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 8.dp)) {
@@ -94,7 +93,6 @@ internal fun SelectionBar(repo: Repo, sel: Selection, playback: Playback) {
             val allLiked = songs.all { it.id in repo.liked }
             BarAction(if (allLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, if (allLiked) "Unlike" else "Like") { then { repo.like(songs, !allLiked) } }
             BarAction(Icons.Rounded.Search, "Lyrics") { then { repo.findLyrics(songs.filterNot { it.isInterlude }) } }
-            BarAction(Icons.Rounded.GraphicEq, "Timing") { timing(songs.filter { it.lyricState != LyricState.WORDS }); if (repo.aiReady) sel.clear() }
             BarAction(Icons.Rounded.Block, "Remove") { confirm = true }
         }
     }
@@ -134,7 +132,7 @@ internal fun LikedCover(modifier: Modifier, radius: androidx.compose.ui.unit.Dp 
 
 /** The ⋮ menu of a song, the same wherever songs are listed. */
 @Composable
-internal fun SongMenu(repo: Repo, t: Track, playback: Playback, timing: (List<Track>) -> Unit, sel: Selection) {
+internal fun SongMenu(repo: Repo, t: Track, playback: Playback, sel: Selection) {
     var open by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     @Composable
@@ -148,7 +146,6 @@ internal fun SongMenu(repo: Repo, t: Track, playback: Playback, timing: (List<Tr
             Item("Play next", Icons.Rounded.SkipNext) { playback.enqueue(listOf(t), true) }
             Item("Add to queue", Icons.AutoMirrored.Rounded.PlaylistAdd) { playback.enqueue(listOf(t), false) }
             Item(if (t.lyrics == null) "Find lyrics" else "Search lyrics again", Icons.Rounded.Search, !t.isInterlude) { repo.findLyrics(listOf(t)) }
-            Item("Get word timing", Icons.Rounded.GraphicEq, t.lyricState != LyricState.WORDS && t.lyricState != LyricState.WORDLESS) { timing(listOf(t)) }
             Item("Select", Icons.Rounded.CheckCircle) { sel.toggle(listOf(t)) }
             Item("Remove & blacklist", Icons.Rounded.Block) { confirm = true }
         }
@@ -204,7 +201,6 @@ internal fun LibraryTab(repo: Repo, q: LibraryQuery, onQuery: (LibraryQuery) -> 
 
 @Composable
 private fun SongList(repo: Repo, songs: List<Track>, sel: Selection, playback: Playback, now: Track?) {
-    val timing = rememberTiming(repo)
     val work = remember(repo.work.items) { repo.work.items.groupBy { it.id } }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
         itemsIndexed(songs, key = { _, t -> t.id }) { i, t ->
@@ -214,7 +210,7 @@ private fun SongList(repo: Repo, songs: List<Track>, sel: Selection, playback: P
             ) {
                 if (t.id in repo.liked) Icon(Icons.Rounded.Favorite, "Liked", tint = Pink, modifier = Modifier.padding(horizontal = 6.dp).size(16.dp))
                 Text(fmt(t.durationMs), color = Sub, fontSize = 13.sp)
-                SongMenu(repo, t, playback, timing, sel)
+                SongMenu(repo, t, playback, sel)
             }
         }
     }

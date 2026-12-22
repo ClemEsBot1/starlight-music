@@ -22,10 +22,6 @@ data class Track(
     val lyrics: String? = null,
     /** Which lookup fetched the lyrics; anything older than [LYRICS_VERSION] is fetched again once. */
     val lyricsVersion: Int = 0,
-    /** The [TIMING_VERSION] that last tried this song on the phone; 0 = not yet. */
-    val timingVersion: Int = 0,
-    /** The word timing was worked out on the phone. */
-    val aiTimed: Boolean = false,
     val categorised: Boolean = false,
 ) {
     val albumKey get() = if (categorised) "${albumArtist ?: artist}\u0000$album" else UNSORTED
@@ -40,20 +36,17 @@ data class Track(
     val lyricLabel get() = when (lyricState) {
         LyricState.WORDLESS -> "Song has no lyrics"
         LyricState.NONE -> "Lyrics missing"
-        LyricState.TEXT -> "Lyrics, no timing"
-        LyricState.LINES -> "Lyrics, line timing"
-        LyricState.SOME_WORDS -> "Lyrics, some word timing"
-        LyricState.WORDS -> "Lyrics, word timing"
-    } + if (aiTimed && lyricState != LyricState.WORDLESS) " (AI)" else ""
+        LyricState.TEXT -> "Lyrics, not synced"
+        LyricState.LINES -> "Lyrics"
+    }
 }
 
 /** WORDLESS = the song has no lyrics to find; NONE = none found yet. */
-enum class LyricState { WORDLESS, NONE, TEXT, LINES, SOME_WORDS, WORDS }
+enum class LyricState { WORDLESS, NONE, TEXT, LINES }
 
-/** How good a song's lyrics are. WORDS = at least 90% of the lines have word timing. */
+/** TEXT = plain words, LINES = follows the song line by line. */
 fun lyricState(lyrics: String?): LyricState = when {
     lyrics.isNullOrBlank() -> LyricState.NONE
-    '<' in lyrics && parseLrc(lyrics)?.any { it.words != null } == true -> if (lacksWordTiming(lyrics)) LyricState.SOME_WORDS else LyricState.WORDS
     parseLrc(lyrics) != null -> LyricState.LINES
     else -> LyricState.TEXT
 }
@@ -81,8 +74,6 @@ fun albumRows(tracks: List<Track>, info: AlbumInfo?): List<AlbumRow> {
 
 /** 3 = never accepts another artist's lyrics. */
 const val LYRICS_VERSION = 3
-/** 2 = isolates the voice first and times syllables. Raise it to have every song timed again. */
-const val TIMING_VERSION = 2
 
 const val UNSORTED = "\u0000unsorted"
 /** The Liked Songs album. */
@@ -93,20 +84,18 @@ data class Blocked(val id: String, val name: String, val reason: String = "Remov
 
 @Serializable
 data class Library(val tracks: List<Track> = emptyList(), val blacklist: List<Blocked> = emptyList(), val albums: List<AlbumInfo> = emptyList(),
-    /** Lyric and timing jobs still waiting when the file was written, so they survive a restart or an update. */
-    val pending: List<Pending> = emptyList(),
+    /** Songs whose lyric search was still waiting when the file was written, so it survives a restart or an update. */
+    val waiting: List<String> = emptyList(),
     val paused: Boolean = false,
     /** Ids of liked songs, newest first. Kept apart from [tracks] so a like outlives a file that is missing for a while. */
     val liked: List<String> = emptyList(),
-    /** The [TIMING_VERSION] for which all songs were queued by themselves, so a cancelled queue stays cancelled. */
-    val timingQueued: Int = 0,
 ) {
     /**
-     * Word times from before [TIMING_VERSION] 2 came from LRCLIB, where many are machine-made and far off, or from
-     * listening without isolating the voice. Keep the line times only; the phone works out the rest again.
+     * Undoes word timing from versions 1.11 to 1.18, which was often wrong and could also move whole lines.
+     * Those lyrics are marked as old, so [Repo.upgradeLyrics] fetches the original line times again.
      */
-    fun dropOldTiming() = copy(tracks = tracks.map {
-        if (it.timingVersion >= 2 || it.lyrics == null || '<' !in it.lyrics) it else it.copy(lyrics = stripWords(it.lyrics), aiTimed = false)
+    fun dropWordTiming() = copy(tracks = tracks.map {
+        if (it.lyrics == null || '<' !in it.lyrics) it else it.copy(lyrics = stripWords(it.lyrics), lyricsVersion = 1)
     })
 
     /** Likes or unlikes [songs], together with hidden duplicate files of them. */
@@ -122,9 +111,6 @@ data class Library(val tracks: List<Track> = emptyList(), val blacklist: List<Bl
         return liked.mapNotNull { byId[it] }.visible()
     }
 }
-
-@Serializable
-data class Pending(val id: String, val kind: Kind)
 
 // ---- File the app writes for Claude ----
 @Serializable
