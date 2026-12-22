@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -186,10 +187,18 @@ fun LyricsScreen(repo: Repo, track: Track, position: Long, onSeek: (Long) -> Uni
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                     Text(track.title, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(track.artist, color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (track.lyrics != null) LyricStatus(track, work)
+                    if (track.lyricState > LyricState.NONE) LyricStatus(track, work)
                 }
-                if (track.lyrics != null && track.lyricState != LyricState.WORDS && work.none { it.active }) SmallButton("Get timing") { timing(listOf(track)) }
+                if (track.lyricState in LyricState.TEXT..LyricState.SOME_WORDS && work.none { it.active }) SmallButton("Get timing") { timing(listOf(track)) }
+                if (work.any { it.active }) CancelButton(repo, track, work)
                 IconButton(onClose) { Icon(Icons.Rounded.KeyboardArrowDown, "Close lyrics", tint = Color.White) }
+            }
+            if (track.lyricState == LyricState.WORDLESS) {
+                Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
+                    Icon(Icons.Rounded.MusicNote, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(96.dp))
+                    Text("Song has no lyrics", color = Sub, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 16.dp))
+                }
+                return@Column
             }
             if (lines.isEmpty()) {
                 Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {

@@ -11,7 +11,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,6 +43,8 @@ class Repo(private val ctx: Context) {
 
     private fun load() = runCatching { json.decodeFromString<Library>(file.readText()) }.getOrDefault(Library())
 
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private var serviceAsked = false // main thread only; at most one start request a second
     private var writePending = false
     private val fileLock = Any()
 
@@ -48,17 +52,22 @@ class Repo(private val ctx: Context) {
     @Synchronized
     private fun save(l: Library) {
         lib = l
+        writeSoon()
+    }
+
+    @Synchronized
+    private fun writeSoon() {
         if (writePending) return
         writePending = true
-        scope.launch {
-            delay(1000)
-            synchronized(fileLock) {
-                val now = synchronized(this@Repo) { writePending = false; lib }
-                val tmp = File(file.path + ".tmp")
-                tmp.writeText(json.encodeToString(Library.serializer(), now))
-                tmp.renameTo(file)
-            }
-        }
+        scope.launch { delay(1000); write() }
+    }
+
+    private fun write() = synchronized(fileLock) {
+        synchronized(this) { writePending = false }
+        val waiting = unrestored + work.items.filter { it.active && !it.auto }.map { Pending(it.id, it.kind) }
+        val tmp = File(file.path + ".tmp")
+        tmp.writeText(json.encodeToString(Library.serializer(), lib.copy(pending = waiting, paused = work.paused)))
+        tmp.renameTo(file)
     }
 
     /** Read-modify-write under one lock: several jobs may finish songs at the same time. */
@@ -72,7 +81,7 @@ class Repo(private val ctx: Context) {
             val msg = runCatching { block() }.getOrElse { "Failed: ${it.message}" }
             message = msg
             busy = null
-            android.os.Handler(android.os.Looper.getMainLooper()).post { android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show() }
+            toast(msg)
         }
     }
 
@@ -171,7 +180,25 @@ class Repo(private val ctx: Context) {
         private set
 
     /** Every lyric search and timing job goes through here: 4 searches at a time, one song listened to at a time. */
-    val work = WorkQueue(scope, mapOf(Kind.LYRICS to 4, Kind.TIMING to 1)) { if (it.kind == Kind.LYRICS) search(it) else time(it) }
+    val work = WorkQueue(scope, mapOf(Kind.LYRICS to 4, Kind.TIMING to 1), ::workChanged) { if (it.kind == Kind.LYRICS) search(it) else time(it) }
+
+    private fun workChanged() {
+        writeSoon()
+        // Posted: this is called while the queue is being changed.
+        main.post { if (!serviceAsked) { serviceAsked = true; main.postDelayed({ serviceAsked = false }, 1000); WorkService.startIfNeeded(ctx, this) } }
+    }
+
+    /** Waiting jobs from the last run, until [restoreWork] puts them back in the queue. */
+    private var unrestored = lib.pending
+
+    /** Carries on where the app left off when it was closed or updated. */
+    fun restoreWork() {
+        val old = unrestored.ifEmpty { return }
+        if (lib.paused) work.pause()
+        resultsSeen = false
+        for (k in Kind.entries) work.add(old.filter { it.kind == k }.map { it.id }, k)
+        unrestored = emptyList()
+    }
 
     /** False from the moment work is queued until its results have been looked at; keeps the banner up. */
     var resultsSeen by mutableStateOf(true)
@@ -184,6 +211,7 @@ class Repo(private val ctx: Context) {
         val searches = mine.count { it.active && it.kind == Kind.LYRICS }
         val timings = mine.count { it.active && it.kind == Kind.TIMING }
         if (searches + timings > 0) return listOfNotNull(
+            "Paused".takeIf { work.paused },
             "Finding lyrics: $searches left".takeIf { searches > 0 }, "Word timing: $timings left".takeIf { timings > 0 },
         ).joinToString("  ·  ")
         if (resultsSeen || mine.isEmpty()) return null
@@ -194,9 +222,11 @@ class Repo(private val ctx: Context) {
 
     /** Queues word timing. Songs without lyrics get a search first; the timing job waits for it. */
     fun getTiming(songs: List<Track>) {
+        val sung = songs.filter { it.lyricState != LyricState.WORDLESS }
+        if (sung.isEmpty()) return
         resultsSeen = false
-        work.add(songs.filter { it.lyrics == null }.map { it.id }, Kind.LYRICS)
-        work.add(songs.map { it.id }, Kind.TIMING)
+        work.add(sung.filter { it.lyrics == null }.map { it.id }, Kind.LYRICS)
+        work.add(sung.map { it.id }, Kind.TIMING)
     }
 
     fun retryFailed() {
@@ -207,20 +237,24 @@ class Repo(private val ctx: Context) {
 
     /** One-time upgrade: lyrics from an older lookup are fetched again. */
     fun upgradeLyrics(alsoMissing: Boolean = false) {
-        val old = lib.tracks.visible().filter { if (it.lyrics == null) alsoMissing else it.lyricsVersion < LYRICS_VERSION }
+        val old = lib.tracks.visible().filter {
+            if (it.lyricState == LyricState.WORDLESS) false
+            else if (it.lyrics == null) alsoMissing else it.lyricsVersion < LYRICS_VERSION
+        }
         if (old.isNotEmpty()) findLyrics(old)
     }
 
     /** Called when a song starts playing: if it needs the model, it goes to the front of the queue. */
     fun aiOnPlay(t: Track?) {
         work.dropAuto()
-        if (t == null || !aiReady || t.aiTried || t.lyrics == null || t.lyricState == LyricState.WORDS) return
+        if (t == null || !aiReady || t.aiTried || t.lyrics == null || t.lyricState == LyricState.WORDS || t.lyricState == LyricState.WORDLESS) return
         work.add(listOf(t.id), Kind.TIMING, front = true, auto = true)
     }
 
-    private fun search(w: Work): Pair<WorkState, String> {
+    private suspend fun search(w: Work): Pair<WorkState, String> {
         val t = lib.tracks.firstOrNull { it.id == w.id } ?: return WorkState.NOTHING to "Song is no longer in the library"
         val new = try { fetchLyrics(t) } catch (e: java.io.IOException) { return WorkState.FAILED to "Network problem: ${e.message}" }
+        currentCoroutineContext().ensureActive() // cancelled or paused meanwhile: change nothing
         // Never trade word timing (possibly the model's) for lyrics without it.
         val keep = new != null && t.lyricsVersion == LYRICS_VERSION && t.lyricState >= LyricState.SOME_WORDS && lyricState(new) < LyricState.SOME_WORDS
         update { cur ->
@@ -236,7 +270,7 @@ class Repo(private val ctx: Context) {
             })
         }
         return when {
-            new == null -> WorkState.NOTHING to "No lyrics found on LRCLIB"
+            new == null -> WorkState.NOTHING to "Song has no lyrics (none on LRCLIB)"
             keep -> WorkState.NOTHING to "Nothing better than what you have"
             else -> WorkState.GOOD to "Found: " + when (lyricState(new)) {
                 LyricState.WORDS -> "word timing"
@@ -310,10 +344,11 @@ class Repo(private val ctx: Context) {
     }
 
     // ---------- In-app update (from GitHub Releases) ----------
-    data class Update(val version: String, val code: Long, val url: String)
+    data class Update(val version: String, val code: Long, val url: String, val notes: String = "")
     var update by mutableStateOf<Update?>(null)
         private set
 
+    val installedVersion: String by lazy { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "" }
     private val installedCode get() = ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode
 
     /** Release tags are v0.1.<run_number> and versionCode = run_number, so the tag's last number is comparable. */
@@ -323,10 +358,25 @@ class Repo(private val ctx: Context) {
         val code = tag.substringAfterLast('.').toLongOrNull() ?: return@launch
         val assets = o.getJSONArray("assets")
         val apk = (0 until assets.length()).map { assets.getJSONObject(it) }.firstOrNull { it.getString("name").endsWith(".apk") } ?: return@launch
-        update = if (code > installedCode) Update(tag.removePrefix("v"), code, apk.getString("browser_download_url")) else null
+        update = if (code > installedCode) Update(tag.removePrefix("v"), code, apk.getString("browser_download_url"), o.optString("body")) else null
     }
 
-    fun installUpdate(u: Update) = job("Downloading update…") {
+    /** Update progress. Separate from [busy]: an update never has to wait for anything else. */
+    var updating by mutableStateOf<String?>(null)
+        private set
+
+    fun installUpdate(u: Update) {
+        if (updating != null) return
+        updating = "Downloading update…"
+        scope.launch {
+            try { download(u) } catch (e: Exception) { message = "Update failed: ${e.message}"; toast("Update failed: ${e.message}") }
+            updating = null
+        }
+    }
+
+    private fun toast(text: String) = main.post { android.widget.Toast.makeText(ctx, text, android.widget.Toast.LENGTH_LONG).show() }
+
+    private fun download(u: Update) {
         val f = File(ctx.cacheDir, "share/update.apk").apply { parentFile!!.mkdirs() }
         val c = open(u.url)
         check(c.responseCode == 200) { "Download failed (HTTP ${c.responseCode})" }
@@ -337,16 +387,16 @@ class Repo(private val ctx: Context) {
                 while (true) {
                     val n = inp.read(buf); if (n < 0) break
                     out.write(buf, 0, n); done += n
-                    if (total > 0) busy = "Downloading update… ${done * 100 / total}%"
+                    if (total > 0) updating = "Downloading update… ${done * 100 / total}%"
                 }
             }
         }
+        write() // Android closes the app to update it: save everything, waiting jobs included, first
         val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f)
         ctx.startActivity(
             android.content.Intent(android.content.Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
         )
-        "Installing Starlight ${u.version}…"
     }
 
     /** Best lyrics LRCLIB has for [t]: word-timed if possible. Null when it has none; throws on network trouble. */
@@ -356,6 +406,7 @@ class Repo(private val ctx: Context) {
             val words = o.str("lyricsfile")?.let(::lyricsfileToLrc)?.takeIf { '<' in it }
             val synced = o.str("syncedLyrics")
             val lyrics = words ?: synced ?: o.str("plainLyrics")
+            val instrumental = o.optBoolean("instrumental")
             val by = o.optString("artistName")
             val off = kotlin.math.abs(o.optDouble("duration", 0.0) - t.durationMs / 1000.0)
         }
@@ -366,6 +417,7 @@ class Repo(private val ctx: Context) {
         // 1. Exact match with word timing: done.
         val exact = get("$LRCLIB/get?artist_name=${enc(artist)}&track_name=${enc(title)}&duration=${t.durationMs / 1000}")?.let { Hit(JSONObject(it)) }
         exact?.words?.let { return it }
+        if (exact != null && exact.instrumental && exact.lyrics == null) return null
         // 2. Searches, loosest last. Same length (3 s) and word timing: done.
         val hits = mutableListOf<Hit>()
         for (q in listOf("track_name=${enc(title)}&artist_name=${enc(artist)}", "q=${enc("$artist $title")}", "track_name=${enc(title)}")) {
@@ -435,12 +487,14 @@ class Repo(private val ctx: Context) {
                     byId.remove(t.id); blacklist += Blocked(t.id, File(t.path).name, "Not music (Claude)"); ignored++
                     continue
                 }
+                // A corrected name deserves a new lyric search.
+                val renamed = p.title != null && p.title != t.title || p.artist != null && p.artist != t.artist
                 byId[t.id] = t.copy(
                     title = p.title ?: t.title, artist = p.artist ?: t.artist, album = p.album ?: t.album,
                     albumArtist = p.albumArtist ?: t.albumArtist, trackNumber = p.trackNumber ?: t.trackNumber,
                     disc = p.disc ?: t.disc, year = p.year ?: t.year,
                     genre = p.genre ?: t.genre, lyrics = p.lyrics ?: t.lyrics,
-                    lyricsVersion = if (p.lyrics != null) LYRICS_VERSION else t.lyricsVersion, categorised = true,
+                    lyricsVersion = if (p.lyrics != null) LYRICS_VERSION else if (t.lyrics == null && renamed) 0 else t.lyricsVersion, categorised = true,
                 )
                 sorted++
             }

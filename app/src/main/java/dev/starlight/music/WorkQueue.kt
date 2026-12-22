@@ -24,9 +24,13 @@ data class Work(val id: String, val kind: Kind, val state: WorkState = WorkState
 class WorkQueue(
     private val scope: CoroutineScope,
     private val slots: Map<Kind, Int>,
+    /** Called whenever what is waiting changes, so it can be saved. */
+    private val onChange: () -> Unit = {},
     private val run: suspend (Work) -> Pair<WorkState, String>,
 ) {
     var items by mutableStateOf<List<Work>>(emptyList())
+        private set
+    var paused by mutableStateOf(false)
         private set
     private val jobs = HashMap<Pair<String, Kind>, Job>()
 
@@ -42,13 +46,36 @@ class WorkQueue(
         pump()
     }
 
+    /** Drops one job, running or not. */
+    @Synchronized
+    fun cancel(id: String, kind: Kind) {
+        items = items.filterNot { it.id == id && it.kind == kind && it.active }
+        jobs.remove(id to kind)?.cancel()
+        pump()
+    }
+
     /** Cancels everything waiting or running; results stay. */
     @Synchronized
     fun stop() {
         items = items.filterNot { it.active }
         jobs.values.forEach { it.cancel() }
         jobs.clear()
+        paused = false
+        onChange()
     }
+
+    /** Stops working but keeps the queue. Songs in progress go back to waiting and start over on [resume]. */
+    @Synchronized
+    fun pause() {
+        paused = true
+        items = items.map { if (it.state == WorkState.RUNNING) it.copy(state = WorkState.QUEUED, note = "") else it }
+        jobs.values.forEach { it.cancel() }
+        jobs.clear()
+        onChange()
+    }
+
+    @Synchronized
+    fun resume() { paused = false; pump() }
 
     @Synchronized
     fun clearResults() { items = items.filter { it.active } }
@@ -72,6 +99,8 @@ class WorkQueue(
 
     @Synchronized
     private fun pump() {
+        onChange()
+        if (paused) return
         for (kind in Kind.entries) while (items.count { it.kind == kind && it.state == WorkState.RUNNING } < (slots[kind] ?: 1)) {
             val searching = if (kind == Kind.TIMING) items.filter { it.kind == Kind.LYRICS && it.active }.map { it.id }.toSet() else emptySet()
             val w = items.firstOrNull { it.kind == kind && it.state == WorkState.QUEUED && it.id !in searching } ?: break

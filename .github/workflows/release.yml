@@ -49,10 +49,18 @@ jobs:
           name: Starlight-${{ env.VERSION_NAME }}
           path: Starlight-*.apk
 
+      # This version's section of the changelog; empty if nobody wrote one.
+      - name: Collect patch notes
+        run: |
+          awk -v v="$VERSION_NAME" '/^## /{on = ($2 == v); next} on' app/src/main/assets/CHANGELOG.md > notes.md
+          cat notes.md
+
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VERSION_NAME }}
           name: Starlight ${{ env.VERSION_NAME }}
+          target_commitish: ${{ github.sha }}
           files: Starlight-*.apk
+          body_path: notes.md
           generate_release_notes: true

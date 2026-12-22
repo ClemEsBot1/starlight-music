@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.*
@@ -27,6 +28,7 @@ private val Good = Color(0xFF8FE3B0)
 private val Warm = Color(0xFFFFD08A)
 
 private fun colour(s: LyricState) = when (s) {
+    LyricState.WORDLESS -> Sub
     LyricState.NONE -> Pink
     LyricState.TEXT, LyricState.LINES, LyricState.SOME_WORDS -> Warm
     LyricState.WORDS -> Good
@@ -72,22 +74,27 @@ internal fun SmallButton(label: String, enabled: Boolean = true, onClick: () -> 
     ) { Text(label, fontSize = 13.sp, maxLines = 1) }
 }
 
+/** Cancels whatever is waiting or running for one song. */
+@Composable
+internal fun CancelButton(repo: Repo, t: Track, work: List<Work>) = IconButton({ work.filter { it.active }.forEach { repo.work.cancel(it.id, it.kind) } }) {
+    Icon(Icons.Rounded.Close, "Cancel for ${t.title}", tint = Sub)
+}
+
 /** The two icon buttons every song row in the Lyrics section has. */
 @Composable
 private fun SongActions(repo: Repo, t: Track, work: List<Work>, timing: (List<Track>) -> Unit) {
-    val searching = work.any { it.active && it.kind == Kind.LYRICS }
-    val listening = work.any { it.active && it.kind == Kind.TIMING }
-    IconButton({ repo.findLyrics(listOf(t)) }, enabled = !searching) {
-        Icon(Icons.Rounded.Search, "Find lyrics for ${t.title}", tint = if (searching) Sub.copy(alpha = 0.25f) else Lavender)
-    }
-    val canTime = !listening && t.lyricState != LyricState.WORDS
+    if (work.any { it.active }) return CancelButton(repo, t, work)
+    // Interludes are never searched. Other songs without lyrics can be: LRCLIB may have them by now.
+    if (t.isInterlude) return
+    IconButton({ repo.findLyrics(listOf(t)) }) { Icon(Icons.Rounded.Search, "Find lyrics for ${t.title}", tint = Lavender) }
+    val canTime = t.lyricState != LyricState.WORDS && t.lyricState != LyricState.WORDLESS
     IconButton({ timing(listOf(t)) }, enabled = canTime) {
         Icon(Icons.Rounded.GraphicEq, "Get word timing for ${t.title}", tint = if (canTime) Lavender else Sub.copy(alpha = 0.25f))
     }
 }
 
 /** Filters of the Lyrics section. RESULTS lists the queue and everything it has finished. */
-enum class LyricFilter(val label: String) { ALL("All"), RESULTS("Queue & results"), NONE("No lyrics"), UNTIMED("No word timing"), WORDS("Word timing") }
+enum class LyricFilter(val label: String) { ALL("All"), RESULTS("Queue & results"), NONE("Lyrics missing"), UNTIMED("No word timing"), WORDS("Word timing"), WORDLESS("Song has no lyrics") }
 
 @Composable
 internal fun LyricsTab(repo: Repo, filter: LyricFilter, onFilter: (LyricFilter) -> Unit) {
@@ -97,7 +104,8 @@ internal fun LyricsTab(repo: Repo, filter: LyricFilter, onFilter: (LyricFilter) 
     val timing = rememberTiming(repo)
     val none = remember(songs) { songs.filter { it.lyricState == LyricState.NONE } }
     val words = remember(songs) { songs.filter { it.lyricState == LyricState.WORDS } }
-    val untimed = remember(songs) { songs.filter { it.lyricState != LyricState.NONE && it.lyricState != LyricState.WORDS } }
+    val untimed = remember(songs) { songs.filter { it.lyricState in LyricState.TEXT..LyricState.SOME_WORDS } }
+    val wordless = remember(songs) { songs.filter { it.lyricState == LyricState.WORDLESS } }
     val active = items.count { it.active }
     // Opening the results counts as having seen them, so the banner on Library can go.
     if (filter == LyricFilter.RESULTS) LaunchedEffect(active) { repo.markResultsSeen() }
@@ -105,7 +113,7 @@ internal fun LyricsTab(repo: Repo, filter: LyricFilter, onFilter: (LyricFilter) 
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             LyricFilter.entries.forEach { f ->
-                val n = when (f) { LyricFilter.ALL -> songs.size; LyricFilter.RESULTS -> items.size; LyricFilter.NONE -> none.size; LyricFilter.UNTIMED -> untimed.size; LyricFilter.WORDS -> words.size }
+                val n = when (f) { LyricFilter.ALL -> songs.size; LyricFilter.RESULTS -> items.size; LyricFilter.NONE -> none.size; LyricFilter.UNTIMED -> untimed.size; LyricFilter.WORDS -> words.size; LyricFilter.WORDLESS -> wordless.size }
                 val sel = f == filter
                 Text(
                     "${f.label}  $n", color = if (sel) Color.White else Sub, fontSize = 13.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
@@ -115,11 +123,12 @@ internal fun LyricsTab(repo: Repo, filter: LyricFilter, onFilter: (LyricFilter) 
             }
         }
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (active > 0) SmallButton("Stop all ($active)") { repo.work.stop() }
+            if (active > 0) SmallButton(if (repo.work.paused) "Resume" else "Pause") { if (repo.work.paused) repo.work.resume() else repo.work.pause() }
+            if (active > 0) SmallButton("Cancel all ($active)") { repo.work.stop() }
             if (filter == LyricFilter.RESULTS && items.size > active) SmallButton("Clear results") { repo.work.clearResults() }
             val failed = items.filter { it.state == WorkState.FAILED }
             if (filter == LyricFilter.RESULTS && failed.isNotEmpty()) SmallButton("Retry failed (${failed.size})") { repo.retryFailed() }
-            if (filter != LyricFilter.RESULTS && filter != LyricFilter.WORDS && filter != LyricFilter.UNTIMED)
+            if (filter == LyricFilter.ALL || filter == LyricFilter.NONE)
                 SmallButton("Find missing lyrics (${none.size})", none.isNotEmpty()) { repo.findLyrics(none) }
             if (filter == LyricFilter.ALL || filter == LyricFilter.UNTIMED)
                 SmallButton("Get timing (${untimed.size})", untimed.isNotEmpty()) { timing(untimed) }
@@ -129,16 +138,16 @@ internal fun LyricsTab(repo: Repo, filter: LyricFilter, onFilter: (LyricFilter) 
             val rows = remember(items, tracks) { items.filter { it.id in tracks }.sortedBy { it.state } } // running, waiting, then results
             if (rows.isEmpty()) return@Column Empty("Nothing queued. Start a lyric search or timing from any song, album or list.")
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
-                items(rows, key = { it.id + it.kind }) { w -> ResultRow(w, tracks.getValue(w.id)) }
+                items(rows, key = { it.id + it.kind }) { w -> ResultRow(repo, w, tracks.getValue(w.id)) }
             }
             return@Column
         }
-        val shown = when (filter) { LyricFilter.NONE -> none; LyricFilter.UNTIMED -> untimed; LyricFilter.WORDS -> words; else -> songs }
+        val shown = when (filter) { LyricFilter.NONE -> none; LyricFilter.UNTIMED -> untimed; LyricFilter.WORDS -> words; LyricFilter.WORDLESS -> wordless; else -> songs }
         if (shown.isEmpty()) return@Column Empty(if (songs.isEmpty()) "No music yet. Open Organise and scan." else "No songs here.")
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
             items(shown, key = { it.id }) { t ->
                 val work = byId[t.id].orEmpty()
-                SongRow(t, { LyricStatus(t, work) }) { SongActions(repo, t, work, timing) }
+                SongRow(t, status = { LyricStatus(t, work) }) { SongActions(repo, t, work, timing) }
             }
         }
     }
@@ -148,24 +157,25 @@ internal fun LyricsTab(repo: Repo, filter: LyricFilter, onFilter: (LyricFilter) 
 private fun Empty(text: String) = Box(Modifier.fillMaxSize().padding(32.dp), Alignment.Center) { Text(text, color = Sub) }
 
 @Composable
-private fun SongRow(t: Track, status: @Composable () -> Unit, trailing: @Composable () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+internal fun SongRow(t: Track, modifier: Modifier = Modifier, titleColour: Color = Color.White, status: (@Composable () -> Unit)? = null, trailing: @Composable () -> Unit) {
+    Row(modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Cover(t.path, Modifier.size(44.dp), 8.dp)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            Text(t.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(t.title, color = titleColour, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(if (t.categorised) "${t.artist} · ${t.album}" else t.artist, color = Sub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            status()
+            status?.invoke()
         }
         trailing()
     }
 }
 
 @Composable
-private fun ResultRow(w: Work, t: Track) {
+private fun ResultRow(repo: Repo, w: Work, t: Track) {
     val colour = when (w.state) { WorkState.RUNNING -> Lavender; WorkState.QUEUED -> Sub; WorkState.GOOD -> Good; WorkState.NOTHING -> Warm; WorkState.FAILED -> Pink }
     val text = w.note.ifEmpty { when (w.state) { WorkState.QUEUED -> "Waiting"; WorkState.RUNNING -> "Working…"; else -> "" } }
-    SongRow(t, { Text(text, color = colour, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }) {
+    SongRow(t, status = { Text(text, color = colour, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }) {
         if (w.state == WorkState.RUNNING) CircularProgressIndicator(Modifier.padding(end = 10.dp).size(16.dp), color = Lavender, strokeWidth = 2.dp)
         Text(if (w.kind == Kind.LYRICS) "Lyrics" else "Timing", color = Sub, fontSize = 12.sp, modifier = Modifier.padding(end = 8.dp))
+        if (w.active) CancelButton(repo, t, listOf(w))
     }
 }

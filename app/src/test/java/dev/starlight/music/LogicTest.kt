@@ -143,12 +143,26 @@ plain: |-
         assertEquals(true, Repo.sameArtist(t.copy(album = "Donda 2"), "Kanye West", "DONDA"))
     }
 
+    @Test fun changelogCoversEveryVersion() {
+        val all = parseChangelog(java.io.File("src/main/assets/CHANGELOG.md").readText())
+        assertEquals((all.size downTo 1).map { "0.1.$it" }, all.map { it.version }) // newest first, no gaps
+        assertEquals(emptyList<Release>(), all.filter { it.notes.isEmpty() || !it.date.matches(Regex("\\d{4}-\\d\\d-\\d\\d")) })
+    }
+
     @Test fun lyricStates() {
         assertEquals(LyricState.NONE, lyricState(null))
         assertEquals(LyricState.TEXT, lyricState("just some words\nand more"))
         assertEquals(LyricState.LINES, lyricState("[00:01.00]line one\n[00:02.00]line two"))
         assertEquals(LyricState.WORDS, lyricState("[00:01.000]<00:01.000>line <00:01.500>one"))
         assertEquals(LyricState.SOME_WORDS, lyricState("[00:01.000]<00:01.000>line <00:01.500>one\n[00:02.00]line two"))
+        // No lyrics to find: interludes always, other songs once a search came back empty.
+        val song = Track("a", "/a", "Runaway")
+        assertEquals(LyricState.NONE, song.lyricState)
+        assertEquals(LyricState.WORDLESS, song.copy(lyricsVersion = LYRICS_VERSION).lyricState)
+        assertEquals(LyricState.WORDLESS, song.copy(title = "All of the Lights (Interlude)").lyricState)
+        // ...until a plan corrects its name.
+        val renamed = Repo.merge(Library(listOf(song.copy(lyricsVersion = LYRICS_VERSION))), Plan(tracks = listOf(PlanTrack("a", title = "Run Away")))).first
+        assertEquals(LyricState.NONE, renamed.tracks[0].lyricState)
         // The cached state must survive saving and loading.
         val lib = Library(listOf(Track("a", "/a", "a", lyrics = "[00:01.00]line one")))
         val back = json.decodeFromString(Library.serializer(), json.encodeToString(Library.serializer(), lib))
@@ -186,6 +200,18 @@ plain: |-
         assertEquals(true, q.items.none { it.active })
         q.add(listOf("e"), Kind.TIMING)
         assertEquals("Te", log.last()) // still works after a stop
+
+        q.add(listOf("f"), Kind.TIMING)
+        q.pause()
+        assertEquals(listOf(WorkState.QUEUED, WorkState.QUEUED), listOf("e", "f").map { state(it, Kind.TIMING) })
+        q.add(listOf("g"), Kind.LYRICS)
+        assertEquals("Te", log.last()) // nothing starts while paused
+        q.resume()
+        assertEquals(listOf("Lg", "Te"), log.takeLast(2)) // the interrupted song starts over
+        assertEquals(WorkState.QUEUED, state("f", Kind.TIMING))
+        q.cancel("e", Kind.TIMING)
+        assertEquals(null, state("e", Kind.TIMING))
+        assertEquals("Tf", log.last()) // the next song takes its place
     }
 
     @Test(expected = IllegalStateException::class) fun mergeRejectsForeignPlan() {

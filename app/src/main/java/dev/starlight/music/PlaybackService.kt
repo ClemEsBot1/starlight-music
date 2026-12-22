@@ -86,7 +86,8 @@ class PlaybackService : MediaSessionService() {
                 JSONObject().put("id", m.mediaId)
                     .put("uri", (m.localConfiguration?.uri ?: m.requestMetadata.mediaUri).toString())
                     .put("title", m.mediaMetadata.title?.toString()).put("artist", m.mediaMetadata.artist?.toString())
-                    .put("album", m.mediaMetadata.albumTitle?.toString()),
+                    .put("album", m.mediaMetadata.albumTitle?.toString())
+                    .put(QUEUED, m.isQueued),
             )
         }
         prefs.edit().putString("queue", queue.toString()).putInt("index", p.currentMediaItemIndex)
@@ -101,7 +102,8 @@ class PlaybackService : MediaSessionService() {
                 .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(uri).build())
                 .setMediaMetadata(
                     MediaMetadata.Builder().setTitle(o.optString("title")).setArtist(o.optString("artist"))
-                        .setAlbumTitle(o.optString("album")).build(),
+                        .setAlbumTitle(o.optString("album"))
+                        .setExtras(if (o.optBoolean(QUEUED)) queuedExtras() else null).build(),
                 ).build()
         }
         if (items.isEmpty()) return@runCatching

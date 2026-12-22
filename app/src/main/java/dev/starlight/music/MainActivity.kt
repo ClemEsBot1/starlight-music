@@ -33,6 +33,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -51,14 +53,11 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.io.File
 
 class MainActivity : ComponentActivity() {
     private var controller by mutableStateOf<MediaController?>(null)
@@ -112,33 +111,12 @@ private sealed interface Screen {
     data class Album(val key: String) : Screen
     data object Player : Screen
     data object Lyrics : Screen
-}
-
-// ---------- Player state ----------
-@Stable
-private class PlayerUi(val c: MediaController) {
-    var id by mutableStateOf(c.currentMediaItem?.mediaId)
-    var playing by mutableStateOf(c.isPlaying)
-    init {
-        c.addListener(object : Player.Listener {
-            override fun onEvents(p: Player, e: Player.Events) { id = p.currentMediaItem?.mediaId; playing = p.isPlaying }
-        })
-    }
-
-    fun play(queue: List<Track>, start: Int) {
-        c.setMediaItems(queue.map { t ->
-            MediaItem.Builder().setMediaId(t.id)
-                .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.fromFile(File(t.path))).build())
-                .setMediaMetadata(MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist).setAlbumTitle(t.album).build())
-                .build()
-        }, start, 0)
-        c.prepare()
-        c.play()
-    }
+    data object Queue : Screen
+    data object Changelog : Screen
 }
 
 @Composable
-private fun position(c: MediaController, fast: Boolean): Long {
+private fun position(c: Player, fast: Boolean): Long {
     var pos by remember { mutableLongStateOf(c.currentPosition) }
     LaunchedEffect(c, fast) { while (true) { pos = c.currentPosition; delay(if (fast) 50 else 500) } }
     return pos
@@ -157,11 +135,11 @@ private fun App(repo: Repo, controller: MediaController) {
 
     val tracks = repo.lib.tracks
     val now = tracks.firstOrNull { it.id == player.id }
-    LaunchedEffect(Unit) { repo.checkUpdate(); repo.upgradeLyrics() }
+    LaunchedEffect(Unit) { repo.checkUpdate(); repo.restoreWork(); repo.upgradeLyrics() }
     LaunchedEffect(now?.id, now?.lyricState, repo.aiReady) { repo.aiOnPlay(now) }
 
     // One shared night sky behind the menus, and the mini player docked under every menu.
-    val menu = stack.last().let { it is Screen.Home || it is Screen.Album }
+    val menu = stack.last().let { it is Screen.Home || it is Screen.Album || it is Screen.Queue || it is Screen.Changelog }
     Box(Modifier.fillMaxSize().nestedScroll(sky)) {
         Starfield(sky = sky)
         Column(Modifier.fillMaxSize()) {
@@ -171,14 +149,19 @@ private fun App(repo: Repo, controller: MediaController) {
                 label = "nav",
             ) { screen ->
                 when (screen) {
-                    Screen.Home -> Home(repo, tab, { tab = it }, filter, { filter = it }) { go(Screen.Album(it)) }
+                    Screen.Home -> Home(repo, tab, { tab = it }, filter, { filter = it }, { go(Screen.Changelog) }) { go(Screen.Album(it)) }
+                    Screen.Changelog -> ChangelogScreen(repo, ::back)
                     is Screen.Album -> AlbumScreen(repo, screen.key, player, now, ::back)
-                    Screen.Player -> now?.let { PlayerScreen(player, it, ::back) { go(Screen.Lyrics) } } ?: LaunchedEffect(Unit) { back() }
+                    Screen.Player -> now?.let { PlayerScreen(player, it, ::back, { go(Screen.Queue) }) { go(Screen.Lyrics) } } ?: LaunchedEffect(Unit) { back() }
+                    Screen.Queue -> now?.let { QueueScreen(player, tracks, it, ::back) } ?: LaunchedEffect(Unit) { back() }
                     Screen.Lyrics -> now?.let { LyricsScreen(repo, it, position(player.c, true), { p -> player.c.seekTo(p) }, ::back) } ?: LaunchedEffect(Unit) { back() }
                 }
             }
             if (menu) {
-                if (now != null) MiniPlayer(player, now) { go(Screen.Player) } else Spacer(Modifier.navigationBarsPadding())
+                if (now != null) MiniPlayer(player, now, { if (stack.last() != Screen.Queue) go(Screen.Queue) }) {
+                    // From the queue, go back to the player it was opened from instead of stacking another one.
+                    if (stack.getOrNull(stack.size - 2) == Screen.Player) back() else go(Screen.Player)
+                } else Spacer(Modifier.navigationBarsPadding())
             }
         }
     }
@@ -188,15 +171,20 @@ private fun App(repo: Repo, controller: MediaController) {
 internal enum class Tab { Library, Lyrics, Organise }
 
 @Composable
-internal fun Home(repo: Repo, tab: Tab, onTab: (Tab) -> Unit, filter: LyricFilter, onFilter: (LyricFilter) -> Unit, onAlbum: (String) -> Unit) {
+internal fun Home(repo: Repo, tab: Tab, onTab: (Tab) -> Unit, filter: LyricFilter, onFilter: (LyricFilter) -> Unit, onChangelog: () -> Unit, onAlbum: (String) -> Unit) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
-            Text(
-                "Starlight", fontSize = 34.sp, fontWeight = FontWeight.Black,
-                style = LocalTextStyle.current.copy(brush = Brush.linearGradient(listOf(Color.White, Lavender, Pink))),
-                modifier = Modifier.padding(20.dp, 16.dp, 20.dp, 8.dp),
-            )
+            Row(Modifier.padding(20.dp, 16.dp, 16.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Starlight", fontSize = 34.sp, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f),
+                    style = LocalTextStyle.current.copy(brush = Brush.linearGradient(listOf(Color.White, Lavender, Pink))),
+                )
+                Row(Modifier.glass(50.dp).tap(onChangelog).padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.History, "Changelog", tint = Lavender, modifier = Modifier.size(16.dp))
+                    Text(repo.installedVersion, color = Sub, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
+                }
+            }
             Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Tab.entries.forEach { i ->
                     val sel = tab == i
@@ -211,12 +199,12 @@ internal fun Home(repo: Repo, tab: Tab, onTab: (Tab) -> Unit, filter: LyricFilte
             repo.update?.let { u ->
                 Row(Modifier.padding(16.dp, 12.dp, 16.dp, 0.dp).fillMaxWidth().glass(16.dp).padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.SystemUpdate, null, tint = Lavender)
-                    Text(repo.busy?.takeIf { it.startsWith("Downloading") } ?: "Starlight ${u.version} is available", color = Color.White, modifier = Modifier.weight(1f).padding(horizontal = 12.dp))
+                    Text(repo.updating ?: "Starlight ${u.version} is available", color = Color.White, modifier = Modifier.weight(1f).tap(onChangelog).padding(horizontal = 12.dp))
                     TextButton({
                         // Android asks once per app before it may install updates.
                         if (ctx.packageManager.canRequestPackageInstalls()) repo.installUpdate(u)
                         else ctx.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${ctx.packageName}")))
-                    }, enabled = repo.busy == null) { Text("Update", color = Lavender, fontWeight = FontWeight.Bold) }
+                    }, enabled = repo.updating == null) { Text("Update", color = Lavender, fontWeight = FontWeight.Bold) }
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -227,10 +215,14 @@ internal fun Home(repo: Repo, tab: Tab, onTab: (Tab) -> Unit, filter: LyricFilte
                         .tap { onFilter(LyricFilter.RESULTS); onTab(Tab.Lyrics) }.padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (repo.work.items.any { w -> w.active }) CircularProgressIndicator(Modifier.size(16.dp), color = Lavender, strokeWidth = 2.dp)
+                    val active = repo.work.items.any { w -> w.active }
+                    if (active && !repo.work.paused) CircularProgressIndicator(Modifier.size(16.dp), color = Lavender, strokeWidth = 2.dp)
                     else Icon(Icons.Rounded.Lyrics, null, tint = Lavender, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(10.dp))
                     Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    if (active) IconButton({ if (repo.work.paused) repo.work.resume() else repo.work.pause() }, Modifier.size(32.dp)) {
+                        Icon(if (repo.work.paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, if (repo.work.paused) "Resume lyrics" else "Pause lyrics", tint = Lavender)
+                    }
                     Icon(Icons.Rounded.ChevronRight, "Show results", tint = Sub, modifier = Modifier.size(18.dp))
                 }
             }
@@ -277,7 +269,7 @@ private fun LibraryGrid(repo: Repo, onAlbum: (String) -> Unit) {
 }
 
 @Composable
-private fun MiniPlayer(player: PlayerUi, t: Track, onOpen: () -> Unit) {
+private fun MiniPlayer(player: PlayerUi, t: Track, onQueue: () -> Unit, onOpen: () -> Unit) {
     val pos = position(player.c, false)
     val dur = player.c.duration.takeIf { it > 0 } ?: t.durationMs
     Column(Modifier.navigationBarsPadding().padding(10.dp, 6.dp, 10.dp, 10.dp).fillMaxWidth().glass(16.dp).tap(onOpen)) {
@@ -290,6 +282,7 @@ private fun MiniPlayer(player: PlayerUi, t: Track, onOpen: () -> Unit) {
         IconButton({ if (player.playing) player.c.pause() else player.c.play() }) {
             Icon(if (player.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (player.playing) "Pause" else "Play", tint = Color.White)
         }
+        IconButton(onQueue) { Icon(Icons.AutoMirrored.Rounded.QueueMusic, "Queue", tint = Color.White) }
     }
     // Song progress along the bottom edge of the bar.
     Box(Modifier.fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.12f))) {
@@ -301,16 +294,22 @@ private fun MiniPlayer(player: PlayerUi, t: Track, onOpen: () -> Unit) {
 // ---------- Album ----------
 @Composable
 private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, onBack: () -> Unit) =
-    AlbumScreen(repo, key, now, { list, i -> player.play(list, i) }, onBack)
+    AlbumScreen(repo, key, now, { list, i -> player.play(list, i) }, player::enqueue, onBack)
 
 @Composable
-internal fun AlbumScreen(repo: Repo, key: String, now: Track?, play: (List<Track>, Int) -> Unit, onBack: () -> Unit) {
+internal fun AlbumScreen(repo: Repo, key: String, now: Track?, play: (List<Track>, Int) -> Unit, enqueue: (List<Track>, Boolean) -> Unit, onBack: () -> Unit) {
     val list = repo.lib.tracks.visible().filter { it.albumKey == key }.sortedWith(compareBy({ it.disc }, { it.trackNumber }, { it.title }))
     var confirm by remember { mutableStateOf<Track?>(null) }
     LaunchedEffect(list.isEmpty()) { if (list.isEmpty()) onBack() }
     if (list.isEmpty()) return
     val head = list.first()
     val timing = rememberTiming(repo)
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    fun queue(songs: List<Track>, next: Boolean) {
+        enqueue(songs, next)
+        val what = if (songs.size == 1) songs[0].title else "${songs.size} songs"
+        android.widget.Toast.makeText(ctx, if (next) "Playing next: $what" else "Added to queue: $what", android.widget.Toast.LENGTH_SHORT).show()
+    }
     val work = repo.work.items.groupBy { it.id }
     val rows = albumRows(list, repo.lib.albums.firstOrNull { it.key == key })
     Box(Modifier.fillMaxSize()) {
@@ -326,11 +325,16 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, play: (List<Track
                     Button({ play(list, 0) }, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Night1)) {
                         Icon(Icons.Rounded.PlayArrow, null); Text("Play", fontWeight = FontWeight.Bold)
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SmallButton("Play next") { queue(list, true) }
+                        SmallButton("Add to queue") { queue(list, false) }
+                    }
                     // Whole-album versions of the buttons each song has: only the songs that need it are queued.
                     fun waiting(t: Track, k: Kind) = work[t.id].orEmpty().any { it.active && it.kind == k }
                     val noLyrics = list.filter { it.lyricState == LyricState.NONE && !waiting(it, Kind.LYRICS) }
-                    val noTiming = list.filter { it.lyricState != LyricState.WORDS && !waiting(it, Kind.TIMING) }
-                    Text("Lyrics on ${list.count { it.lyrics != null }} of ${list.size} · word timing on ${list.count { it.lyricState == LyricState.WORDS }}", color = Sub, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+                    val noTiming = list.filter { it.lyricState != LyricState.WORDS && it.lyricState != LyricState.WORDLESS && !waiting(it, Kind.TIMING) }
+                    val sung = list.filter { it.lyricState != LyricState.WORDLESS }
+                    Text("Lyrics on ${sung.count { it.lyrics != null }} of ${sung.size} · word timing on ${sung.count { it.lyricState == LyricState.WORDS }}", color = Sub, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SmallButton("Find lyrics (${noLyrics.size})", noLyrics.isNotEmpty()) { repo.findLyrics(noLyrics) }
                         SmallButton("Get timing (${noTiming.size})", noTiming.isNotEmpty()) { timing(noTiming) }
@@ -360,17 +364,20 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, play: (List<Track
                         LyricStatus(t, work[t.id].orEmpty())
                     }
                     // The next useful step for this song, if any. Both actions are always in the menu.
-                    if (work[t.id].orEmpty().none { it.active }) when (t.lyricState) {
+                    if (work[t.id].orEmpty().any { it.active }) CancelButton(repo, t, work[t.id].orEmpty())
+                    else when (t.lyricState) {
                         LyricState.NONE -> IconButton({ repo.findLyrics(listOf(t)) }) { Icon(Icons.Rounded.Search, "Find lyrics for ${t.title}", tint = Lavender) }
-                        LyricState.WORDS -> {}
+                        LyricState.WORDS, LyricState.WORDLESS -> {}
                         else -> IconButton({ timing(listOf(t)) }) { Icon(Icons.Rounded.GraphicEq, "Get word timing for ${t.title}", tint = Lavender) }
                     }
                     Text(fmt(t.durationMs), color = Sub, fontSize = 13.sp)
                     Box {
                         IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "More", tint = Sub) }
                         DropdownMenu(menu, { menu = false }) {
-                            DropdownMenuItem({ Text(if (t.lyrics == null) "Find lyrics" else "Search lyrics again") }, { menu = false; repo.findLyrics(listOf(t)) }, leadingIcon = { Icon(Icons.Rounded.Search, null) })
-                            DropdownMenuItem({ Text("Get word timing") }, { menu = false; timing(listOf(t)) }, enabled = t.lyricState != LyricState.WORDS, leadingIcon = { Icon(Icons.Rounded.GraphicEq, null) })
+                            DropdownMenuItem({ Text("Play next") }, { menu = false; queue(listOf(t), true) }, leadingIcon = { Icon(Icons.Rounded.SkipNext, null) })
+                            DropdownMenuItem({ Text("Add to queue") }, { menu = false; queue(listOf(t), false) }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, null) })
+                            DropdownMenuItem({ Text(if (t.lyrics == null) "Find lyrics" else "Search lyrics again") }, { menu = false; repo.findLyrics(listOf(t)) }, enabled = !t.isInterlude, leadingIcon = { Icon(Icons.Rounded.Search, null) })
+                            DropdownMenuItem({ Text("Get word timing") }, { menu = false; timing(listOf(t)) }, enabled = t.lyricState != LyricState.WORDS && t.lyricState != LyricState.WORDLESS, leadingIcon = { Icon(Icons.Rounded.GraphicEq, null) })
                             DropdownMenuItem({ Text("Remove & blacklist") }, { menu = false; confirm = t }, leadingIcon = { Icon(Icons.Rounded.Block, null) })
                         }
                     }
@@ -391,7 +398,7 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, play: (List<Track
 
 // ---------- Player ----------
 @Composable
-private fun PlayerScreen(player: PlayerUi, t: Track, onBack: () -> Unit, onLyrics: () -> Unit) {
+private fun PlayerScreen(player: PlayerUi, t: Track, onBack: () -> Unit, onQueue: () -> Unit, onLyrics: () -> Unit) {
     val c = player.c
     val pos = position(c, false)
     val dur = c.duration.takeIf { it > 0 } ?: t.durationMs
@@ -422,15 +429,23 @@ private fun PlayerScreen(player: PlayerUi, t: Track, onBack: () -> Unit, onLyric
                 IconButton({ c.seekToNext() }) { Icon(Icons.Rounded.SkipNext, "Next", tint = Color.White, modifier = Modifier.size(36.dp)) }
             }
             Spacer(Modifier.height(20.dp))
-            Row(Modifier.glass(50.dp).tap(onLyrics).padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Lyrics, null, tint = Color.White); Spacer(Modifier.width(8.dp)); Text("Lyrics", color = Color.White, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                PlayerButton(Icons.Rounded.Lyrics, "Lyrics", onLyrics)
+                PlayerButton(Icons.AutoMirrored.Rounded.QueueMusic, "Queue", onQueue)
             }
             Spacer(Modifier.weight(1f))
         }
     }
 }
 
-private fun fmt(ms: Long) = "%d:%02d".format(ms / 60000, ms / 1000 % 60)
+@Composable
+private fun PlayerButton(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, onClick: () -> Unit) {
+    Row(Modifier.glass(50.dp).tap(onClick).padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, tint = Color.White); Spacer(Modifier.width(8.dp)); Text(label, color = Color.White, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+internal fun fmt(ms: Long) = "%d:%02d".format(ms / 60000, ms / 1000 % 60)
 
 // ---------- Organise ----------
 @Composable

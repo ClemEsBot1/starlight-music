@@ -31,17 +31,23 @@ data class Track(
     /** Same song in the same album slot: treated as a duplicate file and hidden. */
     val dupKey get() = if (categorised) "$albumKey|$disc|$trackNumber|${title.lowercase()}" else id
 
-    val lyricState by lazy { lyricState(lyrics) }
+    val isInterlude get() = title.contains("(interlude)", ignoreCase = true)
+    /** An interlude, or a completed search that found nothing, counts as a song without lyrics. */
+    val lyricState by lazy {
+        if (isInterlude || lyrics == null && lyricsVersion >= LYRICS_VERSION) LyricState.WORDLESS else lyricState(lyrics)
+    }
     val lyricLabel get() = when (lyricState) {
-        LyricState.NONE -> "No lyrics"
+        LyricState.WORDLESS -> "Song has no lyrics"
+        LyricState.NONE -> "Lyrics missing"
         LyricState.TEXT -> "Lyrics, no timing"
         LyricState.LINES -> "Lyrics, line timing"
         LyricState.SOME_WORDS -> "Lyrics, some word timing"
         LyricState.WORDS -> "Lyrics, word timing"
-    } + if (aiTimed) " (AI)" else ""
+    } + if (aiTimed && lyricState != LyricState.WORDLESS) " (AI)" else ""
 }
 
-enum class LyricState { NONE, TEXT, LINES, SOME_WORDS, WORDS }
+/** WORDLESS = the song has no lyrics to find; NONE = none found yet. */
+enum class LyricState { WORDLESS, NONE, TEXT, LINES, SOME_WORDS, WORDS }
 
 /** How good a song's lyrics are. WORDS = at least 90% of the lines have word timing. */
 fun lyricState(lyrics: String?): LyricState = when {
@@ -81,7 +87,14 @@ const val UNSORTED = "\u0000unsorted"
 data class Blocked(val id: String, val name: String, val reason: String = "Removed by you")
 
 @Serializable
-data class Library(val tracks: List<Track> = emptyList(), val blacklist: List<Blocked> = emptyList(), val albums: List<AlbumInfo> = emptyList())
+data class Library(val tracks: List<Track> = emptyList(), val blacklist: List<Blocked> = emptyList(), val albums: List<AlbumInfo> = emptyList(),
+    /** Lyric and timing jobs still waiting when the file was written, so they survive a restart or an update. */
+    val pending: List<Pending> = emptyList(),
+    val paused: Boolean = false,
+)
+
+@Serializable
+data class Pending(val id: String, val kind: Kind)
 
 // ---- File the app writes for Claude ----
 @Serializable
