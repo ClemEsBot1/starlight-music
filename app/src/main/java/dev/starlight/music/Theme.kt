@@ -1,6 +1,7 @@
 package dev.starlight.music
 
 import android.graphics.BitmapFactory
+import android.os.Build
 import android.media.MediaMetadataRetriever
 import android.provider.Settings
 import android.util.LruCache
@@ -22,26 +23,35 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.random.Random
 
@@ -62,20 +72,63 @@ fun reducedMotion(): Boolean {
     return remember { Settings.Global.getFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }
 }
 
+/**
+ * Lets lists move the night sky: stars drift with the scroll, near (big) ones further than far ones, and a
+ * fast fling smears them slightly. Attach with Modifier.nestedScroll(sky) above the lists.
+ */
+class Sky : NestedScrollConnection {
+    private var target = 0f
+    var offset by mutableFloatStateOf(0f)
+        private set
+    /** Scroll speed in screen heights per second, smoothed. */
+    var speed by mutableFloatStateOf(0f)
+        private set
+
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+        target += consumed.y
+        return Offset.Zero
+    }
+
+    /** Eases towards the scroll position; called once per frame with the frame time in seconds. */
+    fun step(dt: Float, height: Float) {
+        if (dt <= 0f || height <= 0f) return
+        val move = (target - offset) * (1f - exp(-14f * dt))
+        if (abs(target - offset) < 0.5f) offset = target else offset += move
+        val now = abs(move) / dt / height
+        speed += (now - speed) * (1f - exp(-10f * dt))
+        if (speed < 0.02f) speed = 0f
+    }
+}
+
 /** Animated night sky: twinkling stars, two nebula glows and an occasional shooting star. */
 @Composable
-fun Starfield(modifier: Modifier = Modifier, stars: Int = 150) {
+fun Starfield(modifier: Modifier = Modifier, stars: Int = 150, sky: Sky? = null) {
     val field = remember { List(stars) { Star(Random.nextFloat(), Random.nextFloat(), Random.nextFloat() * 1.4f + 0.4f, Random.nextFloat() * 6.28f, Random.nextFloat() * 1.2f + 0.4f) } }
     val still = reducedMotion()
-    val time by produceState(0f) { if (!still) while (true) withFrameMillis { value = it / 1000f } }
-    Canvas(modifier.fillMaxSize()) {
+    val height = LocalWindowInfo.current.containerSize.height.toFloat()
+    val time by produceState(0f, height) {
+        var last = 0L
+        if (!still) while (true) withFrameMillis {
+            value = it / 1000f
+            if (last > 0) sky?.step(((it - last) / 1000f).coerceAtMost(0.05f), height)
+            last = it
+        }
+    }
+    // Light motion blur along the scroll direction, only above a brisk scroll (Android 12+).
+    val smear = if (sky == null || still || Build.VERSION.SDK_INT < 31) Modifier else Modifier.graphicsLayer {
+        val b = ((sky.speed - 0.8f) * 3f).coerceIn(0f, 7f)
+        renderEffect = if (b > 0.3f) BlurEffect(0.4f + b * 0.15f, b.dp.toPx() / 2, TileMode.Clamp) else null
+    }
+    Canvas(modifier.fillMaxSize().then(smear)) {
         drawRect(Brush.verticalGradient(listOf(Night1, Night2, Night3)))
-        drawCircle(Brush.radialGradient(listOf(Lavender.copy(alpha = 0.16f), Color.Transparent), Offset(size.width * 0.85f, size.height * 0.12f), size.width * 0.8f))
-        drawCircle(Brush.radialGradient(listOf(Pink.copy(alpha = 0.10f), Color.Transparent), Offset(size.width * 0.1f, size.height * 0.85f), size.width * 0.9f))
+        drawRect(Brush.radialGradient(listOf(Lavender.copy(alpha = 0.16f), Color.Transparent), Offset(size.width * 0.85f, size.height * 0.12f), size.width * 0.8f))
+        drawRect(Brush.radialGradient(listOf(Pink.copy(alpha = 0.10f), Color.Transparent), Offset(size.width * 0.1f, size.height * 0.85f), size.width * 0.9f))
+        val shift = if (still) 0f else sky?.offset ?: 0f
         val t = time // read in draw phase only: no recomposition per frame
         field.forEach { s ->
             val a = 0.25f + 0.75f * ((sin(t * s.speed + s.phase) + 1f) / 2f)
-            drawCircle(Color.White.copy(alpha = a), s.r.dp.toPx(), Offset(s.x * size.width, s.y * size.height))
+            val y = (s.y * size.height + shift * (0.06f + 0.1f * s.r)).mod(size.height) // bigger = nearer = moves more
+            drawCircle(Color.White.copy(alpha = a), s.r.dp.toPx(), Offset(s.x * size.width, y))
         }
         // Shooting star: one every 9 s, lasting 0.9 s.
         val cycle = t % 9f

@@ -28,6 +28,10 @@ Starlight identifies each track by a fingerprint of its content (size + first 64
 
 Every field except `id` is optional. `lyrics` (LRC or plain text) is optional too. When it is missing, Starlight fetches lyrics from LRCLIB.
 
+## Lyrics section
+
+The **Lyrics** tab shows which songs have lyrics and what kind of timing they have. Every song and album has buttons to find lyrics and to get word timing. Requests go into a queue: 4 lyric searches run at a time, and the phone listens to one song at a time. **Queue & results** lists everything waiting, running and finished.
+
 ## Word timing
 
 Each word lights up as it is sung when Starlight knows the timing of every word. It tries these sources in order:

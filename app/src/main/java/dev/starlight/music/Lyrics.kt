@@ -11,6 +11,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -170,7 +171,9 @@ fun activeLine(lines: List<LyricLine>, pos: Long): Int = lines.indexOfLast { it.
  * behind big bold lines. The current line fills left-to-right as it's sung; distant lines blur out.
  */
 @Composable
-fun LyricsScreen(track: Track, position: Long, onSeek: (Long) -> Unit, onClose: () -> Unit) {
+fun LyricsScreen(repo: Repo, track: Track, position: Long, onSeek: (Long) -> Unit, onClose: () -> Unit) {
+    val timing = rememberTiming(repo)
+    val work = repo.work.items.filter { it.id == track.id }
     val synced = remember(track.lyrics) { track.lyrics?.let(::parseLrc) }
     val lines = synced ?: track.lyrics?.lines()?.map { LyricLine(-1, it) }.orEmpty()
     val active = if (synced != null) activeLine(synced, position + 150) else -1
@@ -182,13 +185,19 @@ fun LyricsScreen(track: Track, position: Long, onSeek: (Long) -> Unit, onClose: 
                 Cover(track.path, Modifier.size(48.dp), 8.dp)
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                     Text(track.title, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(track.artist + if (track.aiTimed) "  ·  AI-timed" else "", color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(track.artist, color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (track.lyrics != null) LyricStatus(track, work)
                 }
+                if (track.lyrics != null && track.lyricState != LyricState.WORDS && work.none { it.active }) SmallButton("Get timing") { timing(listOf(track)) }
                 IconButton(onClose) { Icon(Icons.Rounded.KeyboardArrowDown, "Close lyrics", tint = Color.White) }
             }
             if (lines.isEmpty()) {
-                Box(Modifier.fillMaxSize(), Alignment.Center) {
-                    Text("No lyrics yet.\nApply a plan from Claude to fetch them.", color = Sub, style = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold))
+                Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
+                    Text("No lyrics yet", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                    val last = work.lastOrNull { it.kind == Kind.LYRICS }
+                    if (last != null) Text(last.note.ifEmpty { "Searching…" }, color = Sub, modifier = Modifier.padding(top = 6.dp))
+                    Spacer(Modifier.size(16.dp))
+                    SmallButton("Find lyrics", last?.active != true) { repo.findLyrics(listOf(track)) }
                 }
                 return@Column
             }

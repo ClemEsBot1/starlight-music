@@ -10,10 +10,8 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -43,12 +41,24 @@ class Repo(private val ctx: Context) {
 
     private fun load() = runCatching { json.decodeFromString<Library>(file.readText()) }.getOrDefault(Library())
 
+    private var writePending = false
+    private val fileLock = Any()
+
+    /** Updates the app at once; the file follows within a second, so a long queue doesn't rewrite it for every song. */
     @Synchronized
     private fun save(l: Library) {
         lib = l
-        val tmp = File(file.path + ".tmp")
-        tmp.writeText(json.encodeToString(Library.serializer(), l))
-        tmp.renameTo(file)
+        if (writePending) return
+        writePending = true
+        scope.launch {
+            delay(1000)
+            synchronized(fileLock) {
+                val now = synchronized(this@Repo) { writePending = false; lib }
+                val tmp = File(file.path + ".tmp")
+                tmp.writeText(json.encodeToString(Library.serializer(), now))
+                tmp.renameTo(file)
+            }
+        }
     }
 
     /** Read-modify-write under one lock: several jobs may finish songs at the same time. */
@@ -147,114 +157,127 @@ class Repo(private val ctx: Context) {
 
     fun applyText(text: String) = job("Reading plan…") { applyNow(text) }
 
-    private suspend fun applyNow(text: String): String {
+    private fun applyNow(text: String): String {
         val (merged, summary) = merge(lib, parsePlan(text))
         save(merged)
-        return "$summary ${findLyrics()}"
+        upgradeLyrics(alsoMissing = true)
+        return summary
     }
 
-    private fun needsLyrics(t: Track) = t.lyrics == null || t.lyricsVersion < LYRICS_VERSION
-    val missingLyrics get() = lib.tracks.visible().count(::needsLyrics)
-
-    /** One-time upgrade: lyrics from an older lookup are fetched again. */
-    fun upgradeLyrics() { if (lib.tracks.any { it.lyrics != null && it.lyricsVersion < LYRICS_VERSION }) findMissingLyrics() }
-
-    fun findMissingLyrics() = job("Finding lyrics…") { findLyrics() }
-
-    /** Fetches lyrics for every visible track that needs them, 4 at a time, saving after each batch. */
-    private suspend fun findLyrics(): String {
-        val todo = lib.tracks.visible().filter(::needsLyrics)
-        var found = 0; var failed = 0
-        todo.chunked(4).forEachIndexed { b, batch ->
-            busy = "Finding lyrics ${minOf((b + 1) * 4, todo.size)}/${todo.size}"
-            val got = kotlinx.coroutines.coroutineScope {
-                batch.map { t -> async(Dispatchers.IO) { t to runCatching { fetchLyrics(t) } } }.awaitAll()
-            }
-            failed += got.count { it.second.isFailure } // network trouble: stays on the list for next time
-            found += got.count { it.second.getOrNull() != null }
-            // Duplicates share lyrics with the copy that was looked up.
-            val done = got.filter { it.second.isSuccess }.associate { it.first.dupKey to it.second.getOrNull() }
-            update { cur ->
-                cur.copy(tracks = cur.tracks.map { t ->
-                    if (t.dupKey !in done) return@map t
-                    val new = done[t.dupKey]
-                    when {
-                        new != null -> t.copy(lyrics = new, lyricsVersion = LYRICS_VERSION, aiTried = false, aiTimed = false)
-                        // Version 2 could store a different artist's song with the same title. Drop what no longer matches.
-                        t.lyricsVersion == 2 -> t.copy(lyrics = null, lyricsVersion = LYRICS_VERSION)
-                        else -> t.copy(lyricsVersion = LYRICS_VERSION)
-                    }
-                })
-            }
-        }
-        return "Lyrics found for $found of ${todo.size}." + if (failed > 0) " $failed failed (network): run Find again." else ""
-    }
-
-    // ---------- AI word timing (backup when nobody published word times) ----------
+    // ---------- Lyrics and word timing ----------
     private val ai = AiTimer(ctx)
     private val aiLock = Mutex()
-    private var aiBatch: Job? = null
-    private var aiSong: Job? = null
     var aiReady by mutableStateOf(ai.ready)
         private set
-    /** Non-null while the batch runs. Separate from [busy], so the rest of the app stays usable. */
-    var aiStatus by mutableStateOf<String?>(null)
+
+    /** Every lyric search and timing job goes through here: 4 searches at a time, one song listened to at a time. */
+    val work = WorkQueue(scope, mapOf(Kind.LYRICS to 4, Kind.TIMING to 1)) { if (it.kind == Kind.LYRICS) search(it) else time(it) }
+
+    /** False from the moment work is queued until its results have been looked at; keeps the banner up. */
+    var resultsSeen by mutableStateOf(true)
         private set
+    fun markResultsSeen() { resultsSeen = true }
 
-    private fun needsAi(t: Track) = !t.aiTried && t.lyrics != null && lacksWordTiming(t.lyrics)
-    fun aiTodo() = lib.tracks.visible().filter(::needsAi)
+    /** One line about the queue for the banner, or null when there is nothing new to tell. */
+    val workSummary: String? get() {
+        val mine = work.items.filterNot { it.auto }
+        val searches = mine.count { it.active && it.kind == Kind.LYRICS }
+        val timings = mine.count { it.active && it.kind == Kind.TIMING }
+        if (searches + timings > 0) return listOfNotNull(
+            "Finding lyrics: $searches left".takeIf { searches > 0 }, "Word timing: $timings left".takeIf { timings > 0 },
+        ).joinToString("  ·  ")
+        if (resultsSeen || mine.isEmpty()) return null
+        return "Done: ${mine.count { it.state == WorkState.GOOD }} of ${mine.size} songs updated"
+    }
 
-    /** Downloads the model if needed, then times every song on the list. Progress is kept per song, so it can be stopped. */
-    fun startAi() {
-        if (aiBatch?.isActive == true) return
-        aiSong?.cancel()
-        aiStatus = "Starting…"
-        aiBatch = scope.launch {
-            try {
-                if (!ai.ready) ai.download(::open) { aiStatus = "Downloading model… $it%" }
-                aiReady = true
-                val todo = aiTodo(); var good = 0
-                todo.forEachIndexed { i, t ->
-                    aiStatus = "Listening to ${i + 1}/${todo.size}: ${t.title}"
-                    if (aiTime(t.id)) good++
+    fun findLyrics(songs: List<Track>) { resultsSeen = false; work.add(songs.map { it.id }, Kind.LYRICS) }
+
+    /** Queues word timing. Songs without lyrics get a search first; the timing job waits for it. */
+    fun getTiming(songs: List<Track>) {
+        resultsSeen = false
+        work.add(songs.filter { it.lyrics == null }.map { it.id }, Kind.LYRICS)
+        work.add(songs.map { it.id }, Kind.TIMING)
+    }
+
+    fun retryFailed() {
+        val failed = work.items.filter { it.state == WorkState.FAILED }
+        resultsSeen = false
+        for (k in Kind.entries) work.add(failed.filter { it.kind == k }.map { it.id }, k)
+    }
+
+    /** One-time upgrade: lyrics from an older lookup are fetched again. */
+    fun upgradeLyrics(alsoMissing: Boolean = false) {
+        val old = lib.tracks.visible().filter { if (it.lyrics == null) alsoMissing else it.lyricsVersion < LYRICS_VERSION }
+        if (old.isNotEmpty()) findLyrics(old)
+    }
+
+    /** Called when a song starts playing: if it needs the model, it goes to the front of the queue. */
+    fun aiOnPlay(t: Track?) {
+        work.dropAuto()
+        if (t == null || !aiReady || t.aiTried || t.lyrics == null || t.lyricState == LyricState.WORDS) return
+        work.add(listOf(t.id), Kind.TIMING, front = true, auto = true)
+    }
+
+    private fun search(w: Work): Pair<WorkState, String> {
+        val t = lib.tracks.firstOrNull { it.id == w.id } ?: return WorkState.NOTHING to "Song is no longer in the library"
+        val new = try { fetchLyrics(t) } catch (e: java.io.IOException) { return WorkState.FAILED to "Network problem: ${e.message}" }
+        // Never trade word timing (possibly the model's) for lyrics without it.
+        val keep = new != null && t.lyricsVersion == LYRICS_VERSION && t.lyricState >= LyricState.SOME_WORDS && lyricState(new) < LyricState.SOME_WORDS
+        update { cur ->
+            cur.copy(tracks = cur.tracks.map {
+                when {
+                    it.dupKey != t.dupKey -> it // duplicates share lyrics with the copy that was looked up
+                    keep || new == it.lyrics && new != null -> it.copy(lyricsVersion = LYRICS_VERSION)
+                    new != null -> it.copy(lyrics = new, lyricsVersion = LYRICS_VERSION, aiTried = false, aiTimed = false)
+                    // Version 2 could store a different artist's song with the same title. Drop what no longer matches.
+                    it.lyricsVersion == 2 -> it.copy(lyrics = null, lyricsVersion = LYRICS_VERSION)
+                    else -> it.copy(lyricsVersion = LYRICS_VERSION)
                 }
-                message = "Word timing added to $good of ${todo.size} songs."
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                message = "AI timing stopped: ${e.message}"
-            } finally {
-                aiStatus = null
+            })
+        }
+        return when {
+            new == null -> WorkState.NOTHING to "No lyrics found on LRCLIB"
+            keep -> WorkState.NOTHING to "Nothing better than what you have"
+            else -> WorkState.GOOD to "Found: " + when (lyricState(new)) {
+                LyricState.WORDS -> "word timing"
+                LyricState.SOME_WORDS -> "word timing on some lines"
+                LyricState.LINES -> "line timing"
+                else -> "text without timing"
             }
         }
     }
 
-    fun stopAi() { aiBatch?.cancel() }
-
-    /** Called when a song starts playing: if it needs the model, it gets it now. Skipping the song cancels it. */
-    fun aiOnPlay(t: Track?) {
-        aiSong?.cancel()
-        if (t == null || !aiReady || aiBatch?.isActive == true || !needsAi(t)) return
-        aiSong = scope.launch { aiTime(t.id) }
-    }
-
-    private suspend fun aiTime(id: String): Boolean = aiLock.withLock {
-        val t = lib.tracks.firstOrNull { it.id == id }?.takeIf(::needsAi) ?: return false
-        val before = t.lyrics!!
+    private suspend fun time(w: Work): Pair<WorkState, String> = aiLock.withLock {
+        val t = lib.tracks.firstOrNull { it.id == w.id } ?: return WorkState.NOTHING to "Song is no longer in the library"
+        val before = t.lyrics ?: return WorkState.NOTHING to "No lyrics to time"
+        if (t.lyricState == LyricState.WORDS) return WorkState.GOOD to "Already has word timing"
+        if (!ai.ready) try {
+            ai.download(::open) { work.note(w.id, w.kind, "Downloading model… $it%") }
+        } catch (e: java.io.IOException) {
+            val why = "Model download failed: ${e.message}"
+            work.failWaiting(Kind.TIMING, why)
+            return WorkState.FAILED to why
+        }
+        aiReady = true
+        work.note(w.id, w.kind, "Listening…")
+        var problem: String? = null
         val better = try {
             ai.time(t.path, before)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Throwable) { // unreadable file, out of memory...: skip this song, keep going
-            android.util.Log.w("Starlight", "AI timing failed for ${t.title}", e); null
+        } catch (e: Throwable) { // unreadable file, out of memory...: this song fails, the queue goes on
+            android.util.Log.w("Starlight", "AI timing failed for ${t.title}", e)
+            problem = "Could not read the song: ${e.message ?: e.javaClass.simpleName}"; null
         }
         update { cur ->
             cur.copy(tracks = cur.tracks.map {
                 if (it.dupKey != t.dupKey || it.lyrics != before) it
-                else it.copy(lyrics = better ?: before, aiTried = true, aiTimed = better != null)
+                else it.copy(lyrics = better ?: before, aiTried = true, aiTimed = it.aiTimed || better != null)
             })
         }
-        better != null
+        if (better == null) return if (problem != null) WorkState.FAILED to problem else WorkState.NOTHING to "The model could not follow the vocals"
+        val sung = parseLrc(better).orEmpty().filter { it.text.contains(' ') }
+        WorkState.GOOD to "Word timing on ${sung.count { it.words != null }} of ${sung.size} lines"
     }
 
     // ---------- Blacklist ----------

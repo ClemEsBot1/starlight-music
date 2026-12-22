@@ -1,5 +1,8 @@
 package dev.starlight.music
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -138,6 +141,51 @@ plain: |-
         assertEquals(false, Repo.sameArtist(t, "Kanye West", "Ken Boothe & Stranger"))
         assertEquals(true, Repo.sameArtist(t, "Kanye West", "Ye, Ant Clemons"))
         assertEquals(true, Repo.sameArtist(t.copy(album = "Donda 2"), "Kanye West", "DONDA"))
+    }
+
+    @Test fun lyricStates() {
+        assertEquals(LyricState.NONE, lyricState(null))
+        assertEquals(LyricState.TEXT, lyricState("just some words\nand more"))
+        assertEquals(LyricState.LINES, lyricState("[00:01.00]line one\n[00:02.00]line two"))
+        assertEquals(LyricState.WORDS, lyricState("[00:01.000]<00:01.000>line <00:01.500>one"))
+        assertEquals(LyricState.SOME_WORDS, lyricState("[00:01.000]<00:01.000>line <00:01.500>one\n[00:02.00]line two"))
+        // The cached state must survive saving and loading.
+        val lib = Library(listOf(Track("a", "/a", "a", lyrics = "[00:01.00]line one")))
+        val back = json.decodeFromString(Library.serializer(), json.encodeToString(Library.serializer(), lib))
+        assertEquals(LyricState.LINES, back.tracks[0].lyricState)
+        assertEquals(LyricState.NONE, back.tracks[0].copy(lyrics = null).lyricState)
+    }
+
+    @Test fun workQueue() {
+        val gates = mutableMapOf<String, CompletableDeferred<Unit>>()
+        val log = mutableListOf<String>()
+        val q = WorkQueue(CoroutineScope(Dispatchers.Unconfined), mapOf(Kind.LYRICS to 2, Kind.TIMING to 1)) { w ->
+            val key = "${w.kind.name[0]}${w.id}"
+            log += key
+            gates.getOrPut(key) { CompletableDeferred() }.await()
+            if (w.id == "bad") error("boom") else WorkState.GOOD to "ok"
+        }
+        fun state(id: String, k: Kind) = q.items.firstOrNull { it.id == id && it.kind == k }?.state
+        fun done(key: String) { gates.getValue(key).complete(Unit) }
+
+        q.add(listOf("a", "b", "c"), Kind.LYRICS)
+        q.add(listOf("a", "a", "d"), Kind.TIMING)
+        q.add(listOf("a"), Kind.LYRICS) // already running: ignored
+        // Two searches at once; a's timing waits for a's search, so d is timed first.
+        assertEquals(listOf("La", "Lb", "Td"), log)
+        done("La")
+        assertEquals(listOf("La", "Lb", "Td", "Lc"), log)
+        q.add(listOf("bad"), Kind.TIMING, front = true)
+        done("Td")
+        assertEquals("Tbad", log.last()) // jumped ahead of a
+        done("Tbad")
+        assertEquals(WorkState.FAILED, state("bad", Kind.TIMING))
+        assertEquals("Ta", log.last()) // one failure doesn't stop the queue
+        q.stop()
+        assertEquals(listOf("a", "d", "bad"), q.items.map { it.id }.sortedBy { listOf("a", "d", "bad").indexOf(it) })
+        assertEquals(true, q.items.none { it.active })
+        q.add(listOf("e"), Kind.TIMING)
+        assertEquals("Te", log.last()) // still works after a stop
     }
 
     @Test(expected = IllegalStateException::class) fun mergeRejectsForeignPlan() {

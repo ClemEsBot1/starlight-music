@@ -30,6 +30,25 @@ data class Track(
     val albumKey get() = if (categorised) "${albumArtist ?: artist}\u0000$album" else UNSORTED
     /** Same song in the same album slot: treated as a duplicate file and hidden. */
     val dupKey get() = if (categorised) "$albumKey|$disc|$trackNumber|${title.lowercase()}" else id
+
+    val lyricState by lazy { lyricState(lyrics) }
+    val lyricLabel get() = when (lyricState) {
+        LyricState.NONE -> "No lyrics"
+        LyricState.TEXT -> "Lyrics, no timing"
+        LyricState.LINES -> "Lyrics, line timing"
+        LyricState.SOME_WORDS -> "Lyrics, some word timing"
+        LyricState.WORDS -> "Lyrics, word timing"
+    } + if (aiTimed) " (AI)" else ""
+}
+
+enum class LyricState { NONE, TEXT, LINES, SOME_WORDS, WORDS }
+
+/** How good a song's lyrics are. WORDS = at least 90% of the lines have word timing. */
+fun lyricState(lyrics: String?): LyricState = when {
+    lyrics.isNullOrBlank() -> LyricState.NONE
+    '<' in lyrics && parseLrc(lyrics)?.any { it.words != null } == true -> if (lacksWordTiming(lyrics)) LyricState.SOME_WORDS else LyricState.WORDS
+    parseLrc(lyrics) != null -> LyricState.LINES
+    else -> LyricState.TEXT
 }
 
 /** Library minus duplicate files (the first copy wins). */

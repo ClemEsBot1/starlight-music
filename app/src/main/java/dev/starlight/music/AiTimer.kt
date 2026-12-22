@@ -11,6 +11,7 @@ import android.media.MediaFormat
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -28,7 +29,7 @@ class AiTimer(ctx: Context) {
         val part = File(model.path + ".part")
         val md = MessageDigest.getInstance("SHA-256")
         val c = open(url)
-        check(c.responseCode == 200) { "Model download failed (HTTP ${c.responseCode})" }
+        if (c.responseCode != 200) throw IOException("HTTP ${c.responseCode}")
         val total = c.contentLengthLong.coerceAtLeast(1)
         c.inputStream.use { inp ->
             part.outputStream().use { out ->
@@ -42,8 +43,8 @@ class AiTimer(ctx: Context) {
             }
         }
         val got = md.digest().joinToString("") { "%02x".format(it) }
-        if (got != sha256) { part.delete(); error("Model download was damaged. Try again.") }
-        check(part.renameTo(model)) { "Could not save the model" }
+        if (got != sha256) { part.delete(); throw IOException("the file was damaged, try again") }
+        if (!part.renameTo(model)) throw IOException("could not save the file")
     }
 
     /** [lyrics] with word timing added, or null when the model could not follow the song. */

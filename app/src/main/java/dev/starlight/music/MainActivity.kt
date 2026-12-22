@@ -42,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -147,18 +148,22 @@ private fun position(c: MediaController, fast: Boolean): Long {
 private fun App(repo: Repo, controller: MediaController) {
     val player = remember(controller) { PlayerUi(controller) }
     var stack by remember { mutableStateOf(listOf<Screen>(Screen.Home)) }
+    var tab by rememberSaveable { mutableStateOf(if (repo.lib.tracks.isEmpty()) Tab.Organise else Tab.Library) }
+    var filter by rememberSaveable { mutableStateOf(LyricFilter.ALL) }
+    val sky = remember { Sky() }
     fun go(s: Screen) { stack = stack + s }
     fun back() { stack = stack.dropLast(1) }
     BackHandler(stack.size > 1) { back() }
 
     val tracks = repo.lib.tracks
     val now = tracks.firstOrNull { it.id == player.id }
-    LaunchedEffect(now?.id, now?.lyricsVersion, repo.aiReady) { repo.aiOnPlay(now) }
+    LaunchedEffect(Unit) { repo.checkUpdate(); repo.upgradeLyrics() }
+    LaunchedEffect(now?.id, now?.lyricState, repo.aiReady) { repo.aiOnPlay(now) }
 
     // One shared night sky behind the menus, and the mini player docked under every menu.
     val menu = stack.last().let { it is Screen.Home || it is Screen.Album }
-    Box(Modifier.fillMaxSize()) {
-        Starfield()
+    Box(Modifier.fillMaxSize().nestedScroll(sky)) {
+        Starfield(sky = sky)
         Column(Modifier.fillMaxSize()) {
             AnimatedContent(
                 stack.last(), Modifier.weight(1f),
@@ -166,10 +171,10 @@ private fun App(repo: Repo, controller: MediaController) {
                 label = "nav",
             ) { screen ->
                 when (screen) {
-                    Screen.Home -> Home(repo, onAlbum = { go(Screen.Album(it)) })
+                    Screen.Home -> Home(repo, tab, { tab = it }, filter, { filter = it }) { go(Screen.Album(it)) }
                     is Screen.Album -> AlbumScreen(repo, screen.key, player, now, ::back)
                     Screen.Player -> now?.let { PlayerScreen(player, it, ::back) { go(Screen.Lyrics) } } ?: LaunchedEffect(Unit) { back() }
-                    Screen.Lyrics -> now?.let { LyricsScreen(it, position(player.c, true), { p -> player.c.seekTo(p) }, ::back) } ?: LaunchedEffect(Unit) { back() }
+                    Screen.Lyrics -> now?.let { LyricsScreen(repo, it, position(player.c, true), { p -> player.c.seekTo(p) }, ::back) } ?: LaunchedEffect(Unit) { back() }
                 }
             }
             if (menu) {
@@ -180,11 +185,11 @@ private fun App(repo: Repo, controller: MediaController) {
 }
 
 // ---------- Home ----------
+internal enum class Tab { Library, Lyrics, Organise }
+
 @Composable
-private fun Home(repo: Repo, onAlbum: (String) -> Unit) {
-    var tab by rememberSaveable { mutableIntStateOf(if (repo.lib.tracks.isEmpty()) 1 else 0) }
+internal fun Home(repo: Repo, tab: Tab, onTab: (Tab) -> Unit, filter: LyricFilter, onFilter: (LyricFilter) -> Unit, onAlbum: (String) -> Unit) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    LaunchedEffect(Unit) { repo.checkUpdate(); repo.upgradeLyrics() }
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
             Text(
@@ -193,13 +198,13 @@ private fun Home(repo: Repo, onAlbum: (String) -> Unit) {
                 modifier = Modifier.padding(20.dp, 16.dp, 20.dp, 8.dp),
             )
             Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Library", "Organise").forEachIndexed { i, label ->
+                Tab.entries.forEach { i ->
                     val sel = tab == i
                     Text(
-                        label, color = if (sel) Night1 else Color.White, fontWeight = FontWeight.SemiBold,
+                        i.name, color = if (sel) Night1 else Color.White, fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clip(CircleShape)
                             .background(if (sel) Lavender else Color.White.copy(alpha = 0.08f))
-                            .tap { tab = i }.padding(horizontal = 18.dp, vertical = 8.dp),
+                            .tap { onTab(i) }.padding(horizontal = 18.dp, vertical = 8.dp),
                     )
                 }
             }
@@ -215,13 +220,31 @@ private fun Home(repo: Repo, onAlbum: (String) -> Unit) {
                 }
             }
             Spacer(Modifier.height(12.dp))
-            if (tab == 0) repo.busy?.let {
+            // What's going on. Tapping the lyrics line opens all its results.
+            if (tab != Tab.Lyrics) repo.workSummary?.let {
+                Row(
+                    Modifier.padding(16.dp, 0.dp, 16.dp, 12.dp).fillMaxWidth().glass(16.dp)
+                        .tap { onFilter(LyricFilter.RESULTS); onTab(Tab.Lyrics) }.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (repo.work.items.any { w -> w.active }) CircularProgressIndicator(Modifier.size(16.dp), color = Lavender, strokeWidth = 2.dp)
+                    else Icon(Icons.Rounded.Lyrics, null, tint = Lavender, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Icon(Icons.Rounded.ChevronRight, "Show results", tint = Sub, modifier = Modifier.size(18.dp))
+                }
+            }
+            if (tab == Tab.Library) repo.busy?.let {
                 Row(Modifier.padding(16.dp, 0.dp, 16.dp, 12.dp).fillMaxWidth().glass(16.dp).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(16.dp), color = Lavender, strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text(it, color = Color.White, fontSize = 13.sp)
                 }
             }
             Box(Modifier.weight(1f)) {
-                if (tab == 0) LibraryGrid(repo, onAlbum) else Organise(repo)
+                when (tab) {
+                    Tab.Library -> LibraryGrid(repo, onAlbum)
+                    Tab.Lyrics -> LyricsTab(repo, filter, onFilter)
+                    Tab.Organise -> Organise(repo)
+                }
             }
         }
     }
@@ -277,12 +300,18 @@ private fun MiniPlayer(player: PlayerUi, t: Track, onOpen: () -> Unit) {
 
 // ---------- Album ----------
 @Composable
-private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, onBack: () -> Unit) {
+private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, onBack: () -> Unit) =
+    AlbumScreen(repo, key, now, { list, i -> player.play(list, i) }, onBack)
+
+@Composable
+internal fun AlbumScreen(repo: Repo, key: String, now: Track?, play: (List<Track>, Int) -> Unit, onBack: () -> Unit) {
     val list = repo.lib.tracks.visible().filter { it.albumKey == key }.sortedWith(compareBy({ it.disc }, { it.trackNumber }, { it.title }))
     var confirm by remember { mutableStateOf<Track?>(null) }
     LaunchedEffect(list.isEmpty()) { if (list.isEmpty()) onBack() }
     if (list.isEmpty()) return
     val head = list.first()
+    val timing = rememberTiming(repo)
+    val work = repo.work.items.groupBy { it.id }
     val rows = albumRows(list, repo.lib.albums.firstOrNull { it.key == key })
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding(), bottom = 12.dp)) {
@@ -294,8 +323,17 @@ private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, 
                     Text(if (key == UNSORTED) "Unsorted" else head.album, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                     Text(if (key == UNSORTED) "Not categorised yet" else listOfNotNull(head.albumArtist ?: head.artist, head.year?.toString()).joinToString(" · "), color = Sub)
                     Spacer(Modifier.height(16.dp))
-                    Button({ player.play(list, 0) }, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Night1)) {
+                    Button({ play(list, 0) }, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Night1)) {
                         Icon(Icons.Rounded.PlayArrow, null); Text("Play", fontWeight = FontWeight.Bold)
+                    }
+                    // Whole-album versions of the buttons each song has: only the songs that need it are queued.
+                    fun waiting(t: Track, k: Kind) = work[t.id].orEmpty().any { it.active && it.kind == k }
+                    val noLyrics = list.filter { it.lyricState == LyricState.NONE && !waiting(it, Kind.LYRICS) }
+                    val noTiming = list.filter { it.lyricState != LyricState.WORDS && !waiting(it, Kind.TIMING) }
+                    Text("Lyrics on ${list.count { it.lyrics != null }} of ${list.size} · word timing on ${list.count { it.lyricState == LyricState.WORDS }}", color = Sub, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SmallButton("Find lyrics (${noLyrics.size})", noLyrics.isNotEmpty()) { repo.findLyrics(noLyrics) }
+                        SmallButton("Get timing (${noTiming.size})", noTiming.isNotEmpty()) { timing(noTiming) }
                     }
                     Spacer(Modifier.height(8.dp))
                 }
@@ -312,18 +350,27 @@ private fun AlbumScreen(repo: Repo, key: String, player: PlayerUi, now: Track?, 
                 val t = (row as Have).track
                 var menu by remember { mutableStateOf(false) }
                 Row(
-                    Modifier.fillMaxWidth().tap { player.play(list, list.indexOf(t)) }.padding(start = 24.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    Modifier.fillMaxWidth().tap { play(list, list.indexOf(t)) }.padding(start = 24.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(if (t.trackNumber > 0) "${t.trackNumber}" else "•", color = Sub, modifier = Modifier.width(28.dp))
                     Column(Modifier.weight(1f)) {
                         Text(t.title, color = if (t.id == now?.id) Lavender else Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(t.artist + if (t.lyrics != null) "  · lyrics" else "", color = Sub, fontSize = 12.sp, maxLines = 1)
+                        Text(t.artist, color = Sub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        LyricStatus(t, work[t.id].orEmpty())
+                    }
+                    // The next useful step for this song, if any. Both actions are always in the menu.
+                    if (work[t.id].orEmpty().none { it.active }) when (t.lyricState) {
+                        LyricState.NONE -> IconButton({ repo.findLyrics(listOf(t)) }) { Icon(Icons.Rounded.Search, "Find lyrics for ${t.title}", tint = Lavender) }
+                        LyricState.WORDS -> {}
+                        else -> IconButton({ timing(listOf(t)) }) { Icon(Icons.Rounded.GraphicEq, "Get word timing for ${t.title}", tint = Lavender) }
                     }
                     Text(fmt(t.durationMs), color = Sub, fontSize = 13.sp)
                     Box {
                         IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "More", tint = Sub) }
                         DropdownMenu(menu, { menu = false }) {
+                            DropdownMenuItem({ Text(if (t.lyrics == null) "Find lyrics" else "Search lyrics again") }, { menu = false; repo.findLyrics(listOf(t)) }, leadingIcon = { Icon(Icons.Rounded.Search, null) })
+                            DropdownMenuItem({ Text("Get word timing") }, { menu = false; timing(listOf(t)) }, enabled = t.lyricState != LyricState.WORDS, leadingIcon = { Icon(Icons.Rounded.GraphicEq, null) })
                             DropdownMenuItem({ Text("Remove & blacklist") }, { menu = false; confirm = t }, leadingIcon = { Icon(Icons.Rounded.Block, null) })
                         }
                     }
@@ -426,16 +473,7 @@ private fun Organise(repo: Repo) {
         }
         if (repo.lib.tracks.isNotEmpty()) TextButton({ export.launch("starlight-library.json") }, enabled = !busy) { Text("Or save the file instead", color = Lavender) }
         Step("3", "Apply Claude's plan", "In the Claude app, share starlight-plan.json to Starlight, or open it here. Your files stay where they are; synced lyrics are downloaded.", "Open plan", repo.lib.tracks.isNotEmpty() && !busy) { import.launch(arrayOf("*/*")) }
-        Step("4", "Lyrics", "${repo.missingLyrics} songs need lyrics or word timing. Keep Starlight open while it searches; run it again to retry any that failed.", "Find", repo.missingLyrics > 0 && !busy) { repo.findMissingLyrics() }
-        val aiTodo = remember(repo.lib.tracks) { repo.aiTodo().size }
-        val aiRunning = repo.aiStatus != null
-        Step(
-            "5", "AI word timing",
-            repo.aiStatus ?: ("$aiTodo songs have no word timing. A speech model on your phone can listen and work it out" +
-                (if (repo.aiReady) ". New songs are done as you play them." else " (one 95 MB download; your music stays on the phone).")),
-            if (aiRunning) "Stop" else "Start", aiRunning || (aiTodo > 0 && !busy),
-        ) { if (aiRunning) repo.stopAi() else repo.startAi() }
-        Step("6", "Review", "Open any album in Library. Use ⋮ → Remove & blacklist to drop a song for good: future scans and plans skip it.", null, false) {}
+        Step("4", "Review", "Open any album in Library. Use ⋮ → Remove & blacklist to drop a song for good: future scans and plans skip it.", null, false) {}
 
         Column(Modifier.fillMaxWidth().glass().padding(16.dp)) {
             Row(Modifier.fillMaxWidth().tap { showBlocked = !showBlocked }, verticalAlignment = Alignment.CenterVertically) {
