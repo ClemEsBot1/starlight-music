@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore.Audio.Media
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -316,6 +317,11 @@ class Repo(private val ctx: Context) {
     }
 
     // ---------- Blacklist ----------
+    // ---------- Likes ----------
+    /** For quick "is it liked?" checks in lists. */
+    val liked by derivedStateOf { lib.liked.toSet() }
+    fun like(songs: List<Track>, on: Boolean) = update { it.like(songs, on) }
+
     /** Removes [songs], along with any hidden duplicate files of them (which would otherwise take their place). */
     fun blacklist(songs: List<Track>) = update { cur ->
         val keys = songs.map { it.dupKey }.toSet()
@@ -509,7 +515,7 @@ class Repo(private val ctx: Context) {
                 if (unknown > 0) append(" $unknown not in library.")
             }
             val keys = plan.albums.map { it.key }.toSet()
-            return Library(byId.values.toList(), blacklist, lib.albums.filter { it.key !in keys } + plan.albums) to msg
+            return lib.copy(tracks = byId.values.toList(), blacklist = blacklist, albums = lib.albums.filter { it.key !in keys } + plan.albums) to msg
         }
 
         private fun String?.clean() = this?.takeIf { it.isNotBlank() && it != "<unknown>" }

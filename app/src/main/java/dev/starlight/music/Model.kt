@@ -82,6 +82,8 @@ fun albumRows(tracks: List<Track>, info: AlbumInfo?): List<AlbumRow> {
 const val LYRICS_VERSION = 3
 
 const val UNSORTED = "\u0000unsorted"
+/** The Liked Songs album. */
+const val LIKED = "\u0000liked"
 
 @Serializable
 data class Blocked(val id: String, val name: String, val reason: String = "Removed by you")
@@ -91,7 +93,22 @@ data class Library(val tracks: List<Track> = emptyList(), val blacklist: List<Bl
     /** Lyric and timing jobs still waiting when the file was written, so they survive a restart or an update. */
     val pending: List<Pending> = emptyList(),
     val paused: Boolean = false,
-)
+    /** Ids of liked songs, newest first. Kept apart from [tracks] so a like outlives a file that is missing for a while. */
+    val liked: List<String> = emptyList(),
+) {
+    /** Likes or unlikes [songs], together with hidden duplicate files of them. */
+    fun like(songs: List<Track>, on: Boolean): Library {
+        val keys = songs.map { it.dupKey }.toSet()
+        val copies = tracks.filter { it.dupKey in keys }.groupBy { it.dupKey }
+        val ids = songs.flatMap { s -> copies[s.dupKey].orEmpty().map { it.id } }.distinct()
+        return copy(liked = if (on) ids.filter { it !in liked } + liked else liked - ids.toSet())
+    }
+
+    fun likedTracks(): List<Track> {
+        val byId = tracks.associateBy { it.id }
+        return liked.mapNotNull { byId[it] }.visible()
+    }
+}
 
 @Serializable
 data class Pending(val id: String, val kind: Kind)

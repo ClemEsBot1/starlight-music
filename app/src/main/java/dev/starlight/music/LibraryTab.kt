@@ -24,6 +24,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -89,6 +90,9 @@ internal fun SelectionBar(repo: Repo, sel: Selection, playback: Playback) {
             BarAction(Icons.Rounded.PlayArrow, "Play") { then { playback.play(songs, 0) } }
             BarAction(Icons.Rounded.SkipNext, "Next") { then { playback.enqueue(songs, true) } }
             BarAction(Icons.AutoMirrored.Rounded.PlaylistAdd, "Queue") { then { playback.enqueue(songs, false) } }
+            // Unlikes only when all of them are liked already.
+            val allLiked = songs.all { it.id in repo.liked }
+            BarAction(if (allLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, if (allLiked) "Unlike" else "Like") { then { repo.like(songs, !allLiked) } }
             BarAction(Icons.Rounded.Search, "Lyrics") { then { repo.findLyrics(songs.filterNot { it.isInterlude }) } }
             BarAction(Icons.Rounded.GraphicEq, "Timing") { timing(songs.filter { it.lyricState != LyricState.WORDS }); if (repo.aiReady) sel.clear() }
             BarAction(Icons.Rounded.Block, "Remove") { confirm = true }
@@ -114,6 +118,20 @@ internal fun ConfirmRemove(songs: List<Track>, onClose: () -> Unit, onConfirm: (
     dismissButton = { TextButton(onClose) { Text("Cancel") } },
 )
 
+@Composable
+internal fun LikeButton(repo: Repo, t: Track, modifier: Modifier = Modifier) {
+    val on = t.id in repo.liked
+    IconButton({ repo.like(listOf(t), !on) }, modifier) {
+        Icon(if (on) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, if (on) "Unlike ${t.title}" else "Like ${t.title}", tint = if (on) Pink else Color.White)
+    }
+}
+
+/** Cover of the Liked Songs album. */
+@Composable
+internal fun LikedCover(modifier: Modifier, radius: androidx.compose.ui.unit.Dp = 14.dp) = Box(
+    modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(radius)).background(Brush.linearGradient(listOf(Night3, Lavender, Pink))), Alignment.Center,
+) { Icon(Icons.Rounded.Favorite, null, tint = Color.White, modifier = Modifier.fillMaxSize(0.36f)) }
+
 /** The ⋮ menu of a song, the same wherever songs are listed. */
 @Composable
 internal fun SongMenu(repo: Repo, t: Track, playback: Playback, timing: (List<Track>) -> Unit, sel: Selection) {
@@ -125,6 +143,8 @@ internal fun SongMenu(repo: Repo, t: Track, playback: Playback, timing: (List<Tr
     Box {
         IconButton({ open = true }) { Icon(Icons.Rounded.MoreVert, "More for ${t.title}", tint = Sub) }
         DropdownMenu(open, { open = false }) {
+            val liked = t.id in repo.liked
+            Item(if (liked) "Unlike" else "Like", if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder) { repo.like(listOf(t), !liked) }
             Item("Play next", Icons.Rounded.SkipNext) { playback.enqueue(listOf(t), true) }
             Item("Add to queue", Icons.AutoMirrored.Rounded.PlaylistAdd) { playback.enqueue(listOf(t), false) }
             Item(if (t.lyrics == null) "Find lyrics" else "Search lyrics again", Icons.Rounded.Search, !t.isInterlude) { repo.findLyrics(listOf(t)) }
@@ -177,7 +197,7 @@ internal fun LibraryTab(repo: Repo, q: LibraryQuery, onQuery: (LibraryQuery) -> 
             if (q.filters > 0) Text("Clear filters", color = Lavender, fontSize = 13.sp, modifier = Modifier.padding(start = 12.dp).tap { onQuery(q.copy(years = null, artists = emptySet(), genres = emptySet(), lyrics = LyricChoice.ANY)) })
         }
         if (shown.isEmpty()) return@Column Box(Modifier.fillMaxSize(), Alignment.Center) { Text("Nothing matches.", color = Sub) }
-        if (q.songs) SongList(repo, shown, sel, playback, now) else AlbumGrid(shown, q, sel, onAlbum)
+        if (q.songs) SongList(repo, shown, sel, playback, now) else AlbumGrid(shown, remember(repo.lib, shown) { shown.map { it.id }.toSet().let { ids -> repo.lib.likedTracks().filter { it.id in ids } } }, q, sel, onAlbum)
     }
     if (sheet) FilterSheet(all, q, onQuery) { sheet = false }
 }
@@ -192,6 +212,7 @@ private fun SongList(repo: Repo, songs: List<Track>, sel: Selection, playback: P
                 t, Modifier.selectable(sel, listOf(t)) { playback.play(songs, i) }, if (t.id == now?.id) Lavender else Color.White, t in sel,
                 status = { LyricStatus(t, work[t.id].orEmpty()) },
             ) {
+                if (t.id in repo.liked) Icon(Icons.Rounded.Favorite, "Liked", tint = Pink, modifier = Modifier.padding(horizontal = 6.dp).size(16.dp))
                 Text(fmt(t.durationMs), color = Sub, fontSize = 13.sp)
                 SongMenu(repo, t, playback, timing, sel)
             }
@@ -200,19 +221,21 @@ private fun SongList(repo: Repo, songs: List<Track>, sel: Selection, playback: P
 }
 
 @Composable
-private fun AlbumGrid(shown: List<Track>, q: LibraryQuery, sel: Selection, onAlbum: (String) -> Unit) {
+private fun AlbumGrid(shown: List<Track>, liked: List<Track>, q: LibraryQuery, sel: Selection, onAlbum: (String) -> Unit) {
     // Albums keep the order their first matching song has, so sorting works here too.
-    val albums = remember(shown) { shown.groupBy { it.albumKey }.entries.sortedBy { it.key == UNSORTED } }
+    val albums = remember(shown, liked) {
+        listOfNotNull((LIKED to liked).takeIf { liked.isNotEmpty() }) + shown.groupBy { it.albumKey }.toList().sortedBy { it.first == UNSORTED }
+    }
     LazyVerticalGrid(
         GridCells.Adaptive(160.dp), contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 24.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        items(albums, key = { it.key }) { (key, list) ->
+        items(albums, key = { it.first }) { (key, list) ->
             val first = list.first()
-            val name = if (key == UNSORTED) "Unsorted" else first.album
+            val name = when (key) { LIKED -> "Liked Songs"; UNSORTED -> "Unsorted"; else -> first.album }
             Column(Modifier.selectable(sel, list) { onAlbum(key) }) {
                 Box {
-                    Cover(first.path, Modifier.fillMaxWidth().aspectRatio(1f))
+                    if (key == LIKED) LikedCover(Modifier.fillMaxWidth().aspectRatio(1f)) else Cover(first.path, Modifier.fillMaxWidth().aspectRatio(1f))
                     val picked = list.count { it in sel }
                     if (picked > 0) Row(Modifier.padding(8.dp).clip(CircleShape).background(Lavender).padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.Check, null, tint = Night1, modifier = Modifier.size(16.dp))
@@ -221,8 +244,9 @@ private fun AlbumGrid(shown: List<Track>, q: LibraryQuery, sel: Selection, onAlb
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(name, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val by = if (key == UNSORTED) "${list.size} songs" else first.mainArtist
-                Text(if (q.sort == SortBy.YEAR && first.year != null) "${first.year} · $by" else by, color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val special = key == UNSORTED || key == LIKED
+                val by = if (special) (if (list.size == 1) "1 song" else "${list.size} songs") else first.mainArtist
+                Text(if (q.sort == SortBy.YEAR && !special && first.year != null) "${first.year} · $by" else by, color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }

@@ -166,14 +166,14 @@ private fun App(ui: UiState, repo: Repo, controller: MediaController) {
                     Screen.Home -> Home(ui, repo, playback, now)
                     Screen.Changelog -> ChangelogScreen(repo, ::back)
                     is Screen.Album -> AlbumScreen(repo, screen.key, now, playback, sel, ::back)
-                    Screen.Player -> now?.let { PlayerScreen(player, it, ::back, { go(Screen.Queue) }) { go(Screen.Lyrics) } } ?: LaunchedEffect(Unit) { back() }
+                    Screen.Player -> now?.let { PlayerScreen(repo, player, it, ::back, { go(Screen.Queue) }) { go(Screen.Lyrics) } } ?: LaunchedEffect(Unit) { back() }
                     Screen.Queue -> now?.let { QueueScreen(player, tracks, it, ::back) } ?: LaunchedEffect(Unit) { back() }
                     Screen.Lyrics -> now?.let { LyricsScreen(repo, it, position(player.c, true), { p -> player.c.seekTo(p) }, ::back) } ?: LaunchedEffect(Unit) { back() }
                 }
             }
             if (sel.active && (stack.last() is Screen.Home || stack.last() is Screen.Album)) SelectionBar(repo, sel, playback)
             if (menu) {
-                if (now != null) MiniPlayer(player, now, { if (stack.last() != Screen.Queue) go(Screen.Queue) }) {
+                if (now != null) MiniPlayer(repo, player, now, { if (stack.last() != Screen.Queue) go(Screen.Queue) }) {
                     // From the queue, go back to the player it was opened from instead of stacking another one.
                     if (stack.getOrNull(stack.size - 2) == Screen.Player) back() else go(Screen.Player)
                 } else Spacer(Modifier.navigationBarsPadding())
@@ -260,7 +260,7 @@ internal fun Home(ui: UiState, repo: Repo, playback: Playback, now: Track?) {
 }
 
 @Composable
-private fun MiniPlayer(player: PlayerUi, t: Track, onQueue: () -> Unit, onOpen: () -> Unit) {
+private fun MiniPlayer(repo: Repo, player: PlayerUi, t: Track, onQueue: () -> Unit, onOpen: () -> Unit) {
     val pos = position(player.c, false)
     val dur = player.c.duration.takeIf { it > 0 } ?: t.durationMs
     Column(Modifier.navigationBarsPadding().padding(10.dp, 6.dp, 10.dp, 10.dp).fillMaxWidth().glass(16.dp).tap(onOpen)) {
@@ -268,8 +268,9 @@ private fun MiniPlayer(player: PlayerUi, t: Track, onQueue: () -> Unit, onOpen: 
         Cover(t.path, Modifier.size(44.dp), 8.dp)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(t.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(t.artist, color = Sub, fontSize = 12.sp, maxLines = 1)
+            Text(t.artist, color = Sub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        LikeButton(repo, t)
         IconButton({ if (player.playing) player.c.pause() else player.c.play() }) {
             Icon(if (player.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (player.playing) "Pause" else "Play", tint = Color.White)
         }
@@ -285,7 +286,8 @@ private fun MiniPlayer(player: PlayerUi, t: Track, onQueue: () -> Unit, onOpen: 
 // ---------- Album ----------
 @Composable
 internal fun AlbumScreen(repo: Repo, key: String, now: Track?, playback: Playback, sel: Selection, onBack: () -> Unit) {
-    val list = repo.lib.tracks.visible().filter { it.albumKey == key }.sortedWith(compareBy({ it.disc }, { it.trackNumber }, { it.title }))
+    val list = if (key == LIKED) repo.lib.likedTracks()
+        else repo.lib.tracks.visible().filter { it.albumKey == key }.sortedWith(compareBy({ it.disc }, { it.trackNumber }, { it.title }))
     LaunchedEffect(list) { sel.pool = list }
     LaunchedEffect(list.isEmpty()) { if (list.isEmpty()) onBack() }
     if (list.isEmpty()) return
@@ -298,10 +300,10 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, playback: Playbac
             item {
                 IconButton(onBack, Modifier.padding(8.dp)) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = Color.White) }
                 Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Cover(head.path, Modifier.fillMaxWidth(0.7f).aspectRatio(1f), 18.dp)
+                    if (key == LIKED) LikedCover(Modifier.fillMaxWidth(0.7f).aspectRatio(1f), 18.dp) else Cover(head.path, Modifier.fillMaxWidth(0.7f).aspectRatio(1f), 18.dp)
                     Spacer(Modifier.height(16.dp))
-                    Text(if (key == UNSORTED) "Unsorted" else head.album, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                    Text(if (key == UNSORTED) "Not categorised yet" else listOfNotNull(head.albumArtist ?: head.artist, head.year?.toString()).joinToString(" · "), color = Sub)
+                    Text(when (key) { LIKED -> "Liked Songs"; UNSORTED -> "Unsorted"; else -> head.album }, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    Text(if (key == LIKED) "${list.size} ${if (list.size == 1) "song" else "songs"}, newest first" else if (key == UNSORTED) "Not categorised yet" else listOfNotNull(head.albumArtist ?: head.artist, head.year?.toString()).joinToString(" · "), color = Sub)
                     Spacer(Modifier.height(16.dp))
                     Button({ playback.play(list, 0) }, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Night1)) {
                         Icon(Icons.Rounded.PlayArrow, null); Text("Play", fontWeight = FontWeight.Bold)
@@ -339,12 +341,13 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, playback: Playbac
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (t in sel) Icon(Icons.Rounded.CheckCircle, null, tint = Lavender, modifier = Modifier.padding(end = 8.dp).size(20.dp))
-                    else Text(if (t.trackNumber > 0) "${t.trackNumber}" else "•", color = Sub, modifier = Modifier.width(28.dp))
+                    else Text(if (key == LIKED) "${list.indexOf(t) + 1}" else if (t.trackNumber > 0) "${t.trackNumber}" else "•", color = Sub, modifier = Modifier.width(28.dp))
                     Column(Modifier.weight(1f)) {
                         Text(t.title, color = if (t.id == now?.id) Lavender else Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(t.artist, color = Sub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         LyricStatus(t, work[t.id].orEmpty())
                     }
+                    if (key != LIKED && t.id in repo.liked) Icon(Icons.Rounded.Favorite, "Liked", tint = Pink, modifier = Modifier.padding(horizontal = 6.dp).size(16.dp))
                     // The next useful step for this song, if any. Both actions are always in the menu.
                     if (work[t.id].orEmpty().any { it.active }) CancelButton(repo, t, work[t.id].orEmpty())
                     else when (t.lyricState) {
@@ -362,7 +365,7 @@ internal fun AlbumScreen(repo: Repo, key: String, now: Track?, playback: Playbac
 
 // ---------- Player ----------
 @Composable
-private fun PlayerScreen(player: PlayerUi, t: Track, onBack: () -> Unit, onQueue: () -> Unit, onLyrics: () -> Unit) {
+private fun PlayerScreen(repo: Repo, player: PlayerUi, t: Track, onBack: () -> Unit, onQueue: () -> Unit, onLyrics: () -> Unit) {
     val c = player.c
     val pos = position(c, false)
     val dur = c.duration.takeIf { it > 0 } ?: t.durationMs
@@ -375,8 +378,13 @@ private fun PlayerScreen(player: PlayerUi, t: Track, onBack: () -> Unit, onQueue
             Spacer(Modifier.weight(1f))
             Cover(t.path, Modifier.fillMaxWidth().aspectRatio(1f), 20.dp)
             Spacer(Modifier.height(28.dp))
-            Text(t.title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
-            Text("${t.artist} — ${t.album}", color = Sub, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(t.title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${t.artist} — ${t.album}", color = Sub, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                LikeButton(repo, t)
+            }
             Slider(
                 value = if (dur > 0) pos.toFloat() / dur else 0f, onValueChange = { c.seekTo((it * dur).toLong()) },
                 colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = Color.White.copy(alpha = 0.2f)),

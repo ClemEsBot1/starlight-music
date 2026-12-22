@@ -178,6 +178,19 @@ plain: |-
         assertEquals(2, LibraryQuery(text = "x", years = 2000..2001, genres = setOf("y")).filters)
     }
 
+    @Test fun likes() {
+        fun t(id: String, title: String) = Track(id, "/$id", title, album = "X", categorised = true)
+        val a = t("a", "A"); val a2 = t("a2", "a"); val b = t("b", "B") // a2 is a duplicate file of a
+        var lib = Library(listOf(a, a2, b)).like(listOf(a), true).like(listOf(b), true).like(listOf(b), true)
+        assertEquals(listOf("b", "a"), lib.likedTracks().map { it.id }) // newest first, duplicates hidden
+        lib = Repo.merge(lib, Plan(tracks = listOf(PlanTrack("b", title = "Better B")))).first
+        assertEquals(listOf("Better B", "A"), lib.likedTracks().map { it.title }) // plans keep likes
+        val gone = lib.copy(tracks = listOf(lib.tracks.first { it.id == "b" }))
+        assertEquals(listOf("b"), gone.likedTracks().map { it.id })
+        assertEquals(2, gone.copy(tracks = lib.tracks).likedTracks().size) // a file that comes back is still liked
+        assertEquals(listOf("b"), lib.like(listOf(a2), false).liked) // unliking takes the duplicate too
+    }
+
     @Test fun lyricStates() {
         assertEquals(LyricState.NONE, lyricState(null))
         assertEquals(LyricState.TEXT, lyricState("just some words\nand more"))
