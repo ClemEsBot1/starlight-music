@@ -107,6 +107,39 @@ plain: |-
         assertEquals(plain.text.length, sungText(plain, 5000, 1000).spanStyles.single().let { it.end - it.start }) // whole line lit at once
     }
 
+    @Test fun borrowsWordTimingOnlyFromTheSameRecording() {
+        fun words(at: Long) = listOf(Word(at, "one "), Word(at + 700, "two"))
+        val mine = (0..5).map { LyricLine(10_000L + it * 4000, "One two $it") }
+        val longIntro = (0..5).map { LyricLine(25_000L + it * 4000, "one, two $it", words(25_000L + it * 4000), 26_500L + it * 4000) }
+        val out = borrowTiming(mine, longIntro)!!
+        assertEquals(listOf(14_000L, 14_700L), out[1].words!!.map { it.timeMs })
+        assertEquals(15_500L, out[1].endMs)
+        // A slower live take: the offset drifts, so nothing is borrowed.
+        assertNull(borrowTiming(mine, longIntro.mapIndexed { i, l -> l.copy(timeMs = l.timeMs + i * 900) }))
+        assertEquals(out[1].words, parseLrc(toLrc(out))!![1].words)
+    }
+
+    @Test fun alignsWordsToModelOutput() {
+        // Fake model output: blank everywhere except "HI" at frame 50 and "YO" at frame 90.
+        val lp = FloatArray(200 * SYMBOLS) { -12f }
+        for (f in 0 until 200) lp[f * SYMBOLS] = -0.01f
+        fun say(f: Int, symbol: Int) { lp[f * SYMBOLS] = -12f; lp[f * SYMBOLS + symbol] = -0.01f }
+        say(50, 11); say(52, 10); say(60, 4); say(90, 22); say(92, 8)
+        val a = alignWords(lp, 0, 200, listOf("Hi,", "808", "yo!"))!!
+        assertEquals(listOf(50, -1, 90), a.start.toList())
+        val line = parseLrc(addWordTiming("[00:01.000]Hi, 808 yo!\n[00:03.500]end", lp)!!)!![0]
+        assertEquals(listOf(960L, 1060L, 1760L), line.words!!.map { it.timeMs })
+        // Nothing resembling the words: leave the line alone rather than guess.
+        assertNull(addWordTiming("[00:01.000]quick brown foxes", lp))
+    }
+
+    @Test fun lyricsMustBeByTheRightArtist() {
+        val t = Track("a", "/a", "Home (Feat. Ant Clemons)", "Kanye West", "Yandhi")
+        assertEquals(false, Repo.sameArtist(t, "Kanye West", "Ken Boothe & Stranger"))
+        assertEquals(true, Repo.sameArtist(t, "Kanye West", "Ye, Ant Clemons"))
+        assertEquals(true, Repo.sameArtist(t.copy(album = "Donda 2"), "Kanye West", "DONDA"))
+    }
+
     @Test(expected = IllegalStateException::class) fun mergeRejectsForeignPlan() {
         Repo.merge(Library(listOf(Track("a", "/a", "a"))), Plan(tracks = listOf(PlanTrack("nope"))))
     }

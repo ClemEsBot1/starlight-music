@@ -182,7 +182,7 @@ fun LyricsScreen(track: Track, position: Long, onSeek: (Long) -> Unit, onClose: 
                 Cover(track.path, Modifier.size(48.dp), 8.dp)
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                     Text(track.title, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(track.artist, color = Sub, fontSize = 13.sp, maxLines = 1)
+                    Text(track.artist + if (track.aiTimed) "  ·  AI-timed" else "", color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 IconButton(onClose) { Icon(Icons.Rounded.KeyboardArrowDown, "Close lyrics", tint = Color.White) }
             }

@@ -20,8 +20,11 @@ data class Track(
     val genre: String? = null,
     val durationMs: Long = 0,
     val lyrics: String? = null,
-    /** 2 = fetched by the word-timing aware lookup; older lyrics get re-fetched once. */
+    /** Which lookup fetched the lyrics; anything older than [LYRICS_VERSION] is fetched again once. */
     val lyricsVersion: Int = 0,
+    /** The on-phone model has had its one go at this song / produced its word timing. */
+    val aiTried: Boolean = false,
+    val aiTimed: Boolean = false,
     val categorised: Boolean = false,
 ) {
     val albumKey get() = if (categorised) "${albumArtist ?: artist}\u0000$album" else UNSORTED
@@ -49,6 +52,9 @@ fun albumRows(tracks: List<Track>, info: AlbumInfo?): List<AlbumRow> {
     val rows = info.tracks.flatMapIndexed { i, title -> byNum[i + 1]?.map(::Have) ?: listOf(Missing(i + 1, title)) }
     return rows + tracks.filter { it.trackNumber !in 1..info.tracks.size }.map(::Have)
 }
+
+/** 3 = borrows word timing from other releases and never accepts another artist's lyrics. */
+const val LYRICS_VERSION = 3
 
 const val UNSORTED = "\u0000unsorted"
 

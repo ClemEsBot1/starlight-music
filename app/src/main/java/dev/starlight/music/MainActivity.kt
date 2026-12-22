@@ -153,6 +153,7 @@ private fun App(repo: Repo, controller: MediaController) {
 
     val tracks = repo.lib.tracks
     val now = tracks.firstOrNull { it.id == player.id }
+    LaunchedEffect(now?.id, now?.lyricsVersion, repo.aiReady) { repo.aiOnPlay(now) }
 
     // One shared night sky behind the menus, and the mini player docked under every menu.
     val menu = stack.last().let { it is Screen.Home || it is Screen.Album }
@@ -426,7 +427,15 @@ private fun Organise(repo: Repo) {
         if (repo.lib.tracks.isNotEmpty()) TextButton({ export.launch("starlight-library.json") }, enabled = !busy) { Text("Or save the file instead", color = Lavender) }
         Step("3", "Apply Claude's plan", "In the Claude app, share starlight-plan.json to Starlight, or open it here. Your files stay where they are; synced lyrics are downloaded.", "Open plan", repo.lib.tracks.isNotEmpty() && !busy) { import.launch(arrayOf("*/*")) }
         Step("4", "Lyrics", "${repo.missingLyrics} songs need lyrics or word timing. Keep Starlight open while it searches; run it again to retry any that failed.", "Find", repo.missingLyrics > 0 && !busy) { repo.findMissingLyrics() }
-        Step("5", "Review", "Open any album in Library. Use ⋮ → Remove & blacklist to drop a song for good: future scans and plans skip it.", null, false) {}
+        val aiTodo = remember(repo.lib.tracks) { repo.aiTodo().size }
+        val aiRunning = repo.aiStatus != null
+        Step(
+            "5", "AI word timing",
+            repo.aiStatus ?: ("$aiTodo songs have no word timing. A speech model on your phone can listen and work it out" +
+                (if (repo.aiReady) ". New songs are done as you play them." else " (one 95 MB download; your music stays on the phone).")),
+            if (aiRunning) "Stop" else "Start", aiRunning || (aiTodo > 0 && !busy),
+        ) { if (aiRunning) repo.stopAi() else repo.startAi() }
+        Step("6", "Review", "Open any album in Library. Use ⋮ → Remove & blacklist to drop a song for good: future scans and plans skip it.", null, false) {}
 
         Column(Modifier.fillMaxWidth().glass().padding(16.dp)) {
             Row(Modifier.fillMaxWidth().tap { showBlocked = !showBlocked }, verticalAlignment = Alignment.CenterVertically) {

@@ -28,9 +28,21 @@ Starlight identifies each track by a fingerprint of its content (size + first 64
 
 Every field except `id` is optional. `lyrics` (LRC or plain text) is optional too. When it is missing, Starlight fetches lyrics from LRCLIB.
 
+## Word timing
+
+Each word lights up as it is sung when Starlight knows the timing of every word. It tries these sources in order:
+
+1. **LRCLIB** word timing for your version of the song.
+2. **Another release.** If only a version with a different length has word timing, Starlight moves that timing onto yours. It does this only when the lines show it is the same recording.
+3. **AI on your phone** (optional, 95 MB download). A speech model listens to the song and finds each known word. Your music never leaves the phone. The lyrics screen shows **AI-timed** for these songs.
+
+When the model is not confident about a line, the whole line lights up instead. On 12 songs from [JamendoLyrics](https://github.com/f90/jamendolyrics) that were not used for tuning, it accepted 33% of lines. In those lines, 88% of words were within 0.3 seconds of the hand-made timing. Clear rap and sparse mixes do best; dense rock does worst.
+
+The model is [wav2vec2-base-960h](https://huggingface.co/facebook/wav2vec2-base-960h) by Facebook AI (Apache-2.0), run with [ONNX Runtime](https://onnxruntime.ai) (MIT). It understands English only.
+
 ## Install
 
-Download the latest APK from [Releases](../../releases). You need Android 11 or newer. On first launch, grant **All files access**: Starlight needs it to move your files.
+Download the latest APK from [Releases](../../releases). You need Android 11 or newer on a 64-bit ARM phone. On first launch, grant **All files access**: Starlight needs it to move your files.
 
 ## Updates
 

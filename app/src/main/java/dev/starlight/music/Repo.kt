@@ -7,12 +7,16 @@ import android.provider.MediaStore.Audio.Media
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -46,6 +50,10 @@ class Repo(private val ctx: Context) {
         tmp.writeText(json.encodeToString(Library.serializer(), l))
         tmp.renameTo(file)
     }
+
+    /** Read-modify-write under one lock: several jobs may finish songs at the same time. */
+    @Synchronized
+    private fun update(change: (Library) -> Library) = save(change(lib))
 
     private fun job(label: String, block: suspend () -> String) {
         if (busy != null) return
@@ -88,7 +96,11 @@ class Repo(private val ctx: Context) {
                 )
             }
         }
-        save(lib.copy(tracks = found.values.toList()))
+        update { cur ->
+            // Keep whatever other jobs changed while we were scanning.
+            val now = cur.tracks.associateBy { it.id }
+            cur.copy(tracks = found.values.map { now[it.id]?.copy(path = it.path) ?: it })
+        }
         "Found ${found.size} songs."
     }
 
@@ -141,32 +153,108 @@ class Repo(private val ctx: Context) {
         return "$summary ${findLyrics()}"
     }
 
-    private fun needsLyrics(t: Track) = t.lyrics == null || t.lyricsVersion < 2
+    private fun needsLyrics(t: Track) = t.lyrics == null || t.lyricsVersion < LYRICS_VERSION
     val missingLyrics get() = lib.tracks.visible().count(::needsLyrics)
 
-    /** One-time upgrade: lyrics fetched before word timing existed are fetched again. */
-    fun upgradeLyrics() { if (lib.tracks.any { it.lyrics != null && it.lyricsVersion < 2 }) findMissingLyrics() }
+    /** One-time upgrade: lyrics from an older lookup are fetched again. */
+    fun upgradeLyrics() { if (lib.tracks.any { it.lyrics != null && it.lyricsVersion < LYRICS_VERSION }) findMissingLyrics() }
 
     fun findMissingLyrics() = job("Finding lyrics…") { findLyrics() }
 
-    /** Fetches lyrics for every visible track without them, 4 at a time, saving after each batch. */
+    /** Fetches lyrics for every visible track that needs them, 4 at a time, saving after each batch. */
     private suspend fun findLyrics(): String {
         val todo = lib.tracks.visible().filter(::needsLyrics)
-        var found = 0
+        var found = 0; var failed = 0
         todo.chunked(4).forEachIndexed { b, batch ->
             busy = "Finding lyrics ${minOf((b + 1) * 4, todo.size)}/${todo.size}"
             val got = kotlinx.coroutines.coroutineScope {
-                batch.map { t -> async(Dispatchers.IO) { t.id to fetchLyrics(t) } }.awaitAll()
-            }.filter { it.second != null }.toMap()
-            if (got.isNotEmpty()) {
-                found += got.size
-                val cur = lib
-                // Duplicates share lyrics with the copy that was looked up.
-                val byDup = cur.tracks.filter { it.id in got }.associate { it.dupKey to got[it.id] }
-                save(cur.copy(tracks = cur.tracks.map { t -> (got[t.id] ?: byDup[t.dupKey])?.let { t.copy(lyrics = it, lyricsVersion = 2) } ?: t }))
+                batch.map { t -> async(Dispatchers.IO) { t to runCatching { fetchLyrics(t) } } }.awaitAll()
+            }
+            failed += got.count { it.second.isFailure } // network trouble: stays on the list for next time
+            found += got.count { it.second.getOrNull() != null }
+            // Duplicates share lyrics with the copy that was looked up.
+            val done = got.filter { it.second.isSuccess }.associate { it.first.dupKey to it.second.getOrNull() }
+            update { cur ->
+                cur.copy(tracks = cur.tracks.map { t ->
+                    if (t.dupKey !in done) return@map t
+                    val new = done[t.dupKey]
+                    when {
+                        new != null -> t.copy(lyrics = new, lyricsVersion = LYRICS_VERSION, aiTried = false, aiTimed = false)
+                        // Version 2 could store a different artist's song with the same title. Drop what no longer matches.
+                        t.lyricsVersion == 2 -> t.copy(lyrics = null, lyricsVersion = LYRICS_VERSION)
+                        else -> t.copy(lyricsVersion = LYRICS_VERSION)
+                    }
+                })
             }
         }
-        return "Lyrics found for $found of ${todo.size}."
+        return "Lyrics found for $found of ${todo.size}." + if (failed > 0) " $failed failed (network): run Find again." else ""
+    }
+
+    // ---------- AI word timing (backup when nobody published word times) ----------
+    private val ai = AiTimer(ctx)
+    private val aiLock = Mutex()
+    private var aiBatch: Job? = null
+    private var aiSong: Job? = null
+    var aiReady by mutableStateOf(ai.ready)
+        private set
+    /** Non-null while the batch runs. Separate from [busy], so the rest of the app stays usable. */
+    var aiStatus by mutableStateOf<String?>(null)
+        private set
+
+    private fun needsAi(t: Track) = !t.aiTried && t.lyrics != null && lacksWordTiming(t.lyrics)
+    fun aiTodo() = lib.tracks.visible().filter(::needsAi)
+
+    /** Downloads the model if needed, then times every song on the list. Progress is kept per song, so it can be stopped. */
+    fun startAi() {
+        if (aiBatch?.isActive == true) return
+        aiSong?.cancel()
+        aiStatus = "Starting…"
+        aiBatch = scope.launch {
+            try {
+                if (!ai.ready) ai.download(::open) { aiStatus = "Downloading model… $it%" }
+                aiReady = true
+                val todo = aiTodo(); var good = 0
+                todo.forEachIndexed { i, t ->
+                    aiStatus = "Listening to ${i + 1}/${todo.size}: ${t.title}"
+                    if (aiTime(t.id)) good++
+                }
+                message = "Word timing added to $good of ${todo.size} songs."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                message = "AI timing stopped: ${e.message}"
+            } finally {
+                aiStatus = null
+            }
+        }
+    }
+
+    fun stopAi() { aiBatch?.cancel() }
+
+    /** Called when a song starts playing: if it needs the model, it gets it now. Skipping the song cancels it. */
+    fun aiOnPlay(t: Track?) {
+        aiSong?.cancel()
+        if (t == null || !aiReady || aiBatch?.isActive == true || !needsAi(t)) return
+        aiSong = scope.launch { aiTime(t.id) }
+    }
+
+    private suspend fun aiTime(id: String): Boolean = aiLock.withLock {
+        val t = lib.tracks.firstOrNull { it.id == id }?.takeIf(::needsAi) ?: return false
+        val before = t.lyrics!!
+        val better = try {
+            ai.time(t.path, before)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) { // unreadable file, out of memory...: skip this song, keep going
+            android.util.Log.w("Starlight", "AI timing failed for ${t.title}", e); null
+        }
+        update { cur ->
+            cur.copy(tracks = cur.tracks.map {
+                if (it.dupKey != t.dupKey || it.lyrics != before) it
+                else it.copy(lyrics = better ?: before, aiTried = true, aiTimed = better != null)
+            })
+        }
+        better != null
     }
 
     // ---------- Blacklist ----------
@@ -182,8 +270,9 @@ class Repo(private val ctx: Context) {
         connectTimeout = 15000; readTimeout = 20000
     }
 
-    /** GET with one retry on network errors, 429 and 5xx. 404 means "not found": no retry. */
+    /** GET with one retry. Null means "not found"; network errors, 429 and 5xx throw, so callers can tell them apart. */
     private fun get(url: String): String? {
+        var last = "no connection"
         repeat(2) { attempt ->
             val code = runCatching {
                 val c = open(url)
@@ -191,9 +280,10 @@ class Repo(private val ctx: Context) {
                 c.responseCode
             }.getOrDefault(-1)
             if (code in 400..499 && code != 429) return null
+            if (code > 0) last = "HTTP $code"
             if (attempt == 0) Thread.sleep(1500)
         }
-        return null
+        throw java.io.IOException(last)
     }
 
     // ---------- In-app update (from GitHub Releases) ----------
@@ -205,7 +295,7 @@ class Repo(private val ctx: Context) {
 
     /** Release tags are v0.1.<run_number> and versionCode = run_number, so the tag's last number is comparable. */
     fun checkUpdate() = scope.launch {
-        val o = get(RELEASES)?.let(::JSONObject) ?: return@launch
+        val o = runCatching { get(RELEASES) }.getOrNull()?.let(::JSONObject) ?: return@launch
         val tag = o.optString("tag_name")
         val code = tag.substringAfterLast('.').toLongOrNull() ?: return@launch
         val assets = o.getJSONArray("assets")
@@ -236,28 +326,40 @@ class Repo(private val ctx: Context) {
         "Installing Starlight ${u.version}…"
     }
 
+    /** Best lyrics LRCLIB has for [t]: word-timed if possible. Null when it has none; throws on network trouble. */
     private fun fetchLyrics(t: Track): String? {
-        fun JSONObject.str(k: String) = if (isNull(k)) null else optString(k).ifBlank { null }
-        fun JSONObject.wordSynced() = str("lyricsfile")?.let(::lyricsfileToLrc)?.takeIf { it.contains('<') }
-        fun JSONObject.lyr() = wordSynced() ?: str("syncedLyrics") ?: str("plainLyrics")
-        fun JSONObject.dur() = kotlin.math.abs(optDouble("duration", 0.0) - t.durationMs / 1000.0)
+        class Hit(o: JSONObject) {
+            fun JSONObject.str(k: String) = if (isNull(k)) null else optString(k).ifBlank { null }
+            val words = o.str("lyricsfile")?.let(::lyricsfileToLrc)?.takeIf { '<' in it }
+            val synced = o.str("syncedLyrics")
+            val lyrics = words ?: synced ?: o.str("plainLyrics")
+            val by = o.optString("artistName")
+            val off = kotlin.math.abs(o.optDouble("duration", 0.0) - t.durationMs / 1000.0)
+        }
         fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
         val artist = t.albumArtist?.takeUnless { it == "Various Artists" } ?: t.artist.split(",", "&", " feat").first().trim()
         val title = cleanTitle(t.title)
-        val sec = t.durationMs / 1000
 
-        // 1. Exact match. If it has word timing, done.
-        val exact = get("$LRCLIB/get?artist_name=${enc(artist)}&track_name=${enc(title)}&duration=$sec")?.let(::JSONObject)
-        exact?.wordSynced()?.let { return it }
-        // 2. Searches, loosest last: closest length within 15 s, preferring word timing, then line timing.
+        // 1. Exact match with word timing: done.
+        val exact = get("$LRCLIB/get?artist_name=${enc(artist)}&track_name=${enc(title)}&duration=${t.durationMs / 1000}")?.let { Hit(JSONObject(it)) }
+        exact?.words?.let { return it }
+        // 2. Searches, loosest last. Same length (3 s) and word timing: done.
+        val hits = mutableListOf<Hit>()
         for (q in listOf("track_name=${enc(title)}&artist_name=${enc(artist)}", "q=${enc("$artist $title")}", "track_name=${enc(title)}")) {
-            val arr = get("$LRCLIB/search?$q")?.let(::JSONArray) ?: continue
-            val hits = (0 until arr.length()).map { arr.getJSONObject(it) }.filter { it.lyr() != null && it.dur() <= 15 }
-            hits.filter { it.dur() <= 3 }.firstNotNullOfOrNull { it.wordSynced() }?.let { return it }
-            exact?.lyr()?.let { return it }
-            hits.minWithOrNull(compareBy({ it.wordSynced() == null }, { it.isNull("syncedLyrics") }, { it.dur() }))?.lyr()?.let { return it }
+            val arr = JSONArray(get("$LRCLIB/search?$q") ?: continue)
+            val new = (0 until arr.length()).map { Hit(arr.getJSONObject(it)) }.filter { it.lyrics != null && sameArtist(t, artist, it.by) }
+            new.filter { it.off <= 3 }.minByOrNull { if (it.words != null) it.off else 99.0 }?.words?.let { return it }
+            hits += new
+            // The title-only search is a last resort.
+            if (q.startsWith("q=") && (exact?.lyrics != null || hits.any { it.off <= 15 })) break
         }
-        return exact?.lyr()
+        val best = exact?.takeIf { it.lyrics != null }
+            ?: hits.filter { it.off <= 15 }.minWithOrNull(compareBy({ it.synced == null }, { it.off })) ?: return null
+        // 3. Line timing only: take word timing from another release of the same recording.
+        val lines = best.synced?.let(::parseLrc)
+            ?: return if (best.off <= 3 || best.words == null) best.lyrics else best.words
+        return hits.mapNotNull { h -> h.words?.let(::parseLrc)?.let { borrowTiming(lines, it) } }
+            .maxByOrNull { l -> l.count { it.words != null } }?.let(::toLrc) ?: best.synced
     }
 
     companion object {
@@ -273,6 +375,17 @@ class Repo(private val ctx: Context) {
             md.update(f.length().toString().toByteArray())
             f.inputStream().use { s -> val b = ByteArray(65536); val n = s.read(b); if (n > 0) md.update(b, 0, n) }
             return md.digest().take(10).joinToString("") { "%02x".format(it) }
+        }
+
+        /**
+         * Whether lyrics credited to [by] can belong to [t]. Titles repeat across artists, so some name must match:
+         * the main artist, or a word from the track's artists, album or title credits ("DONDA", "feat. Ant Clemons").
+         */
+        fun sameArtist(t: Track, main: String, by: String): Boolean {
+            if (by.contains(main, ignoreCase = true)) return true
+            fun words(s: String) = Regex("[\\p{L}\\p{N}]{3,}").findAll(s.lowercase()).map { it.value }.toSet() - setOf("the", "and", "feat", "with")
+            val credits = Regex("""[(\[](?:feat|ft|with)\.?\s([^)\]]*)""", RegexOption.IGNORE_CASE).find(t.title)?.groupValues?.get(1).orEmpty()
+            return words(by).any { it in words("${t.artist} ${t.album} $credits") }
         }
 
         /** "Gone (feat. X)" -> "Gone"; also drops "(Album Version (Edited))" style suffixes. */
@@ -303,7 +416,8 @@ class Repo(private val ctx: Context) {
                     title = p.title ?: t.title, artist = p.artist ?: t.artist, album = p.album ?: t.album,
                     albumArtist = p.albumArtist ?: t.albumArtist, trackNumber = p.trackNumber ?: t.trackNumber,
                     disc = p.disc ?: t.disc, year = p.year ?: t.year,
-                    genre = p.genre ?: t.genre, lyrics = p.lyrics ?: t.lyrics, categorised = true,
+                    genre = p.genre ?: t.genre, lyrics = p.lyrics ?: t.lyrics,
+                    lyricsVersion = if (p.lyrics != null) LYRICS_VERSION else t.lyricsVersion, categorised = true,
                 )
                 sorted++
             }
